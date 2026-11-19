@@ -1,6 +1,5 @@
-import { db, auth } from './firebase';
-import { collection, doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { handleFirestoreError, OperationType } from './firestoreUtils';
+import { setErpDoc } from './lib/erpDb';
+import { formatReadableError } from './firestoreUtils';
 
 export interface PharmacyProduct {
   code: string;
@@ -241,30 +240,10 @@ export const initialMedicines: PharmacyProduct[] = [
 ];
 
 export const seedDatabase = async (siteId: string) => {
-  if (!auth.currentUser) {
-    throw new Error('Authentification requise pour initialiser la base Firestore.');
-  }
-
   try {
-    // 1. Ensure parent site document exists
-    await setDoc(
-      doc(db, 'sites', siteId),
-      {
-        id: siteId,
-        code: 'DEP-KIN-01',
-        name: 'Pharmacie Centrale Gombe',
-        city: 'Kinshasa',
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    const inventoryRef = collection(db, 'sites', siteId, 'inventory');
-    const lotsRef = collection(db, 'sites', siteId, 'lots');
-
     for (const item of initialMedicines) {
       const docId = item.code.toLowerCase();
-      await setDoc(doc(inventoryRef, docId), {
+      await setErpDoc(siteId, 'inventory', docId, {
         code: item.code,
         barcode: item.barcode,
         name: item.name,
@@ -283,7 +262,7 @@ export const seedDatabase = async (siteId: string) => {
         updatedAt: new Date().toISOString(),
       });
 
-      await setDoc(doc(lotsRef, item.lotNumber.toLowerCase()), {
+      await setErpDoc(siteId, 'lots', item.lotNumber.toLowerCase(), {
         productId: docId,
         productCode: item.code,
         productName: item.name,
@@ -293,11 +272,10 @@ export const seedDatabase = async (siteId: string) => {
         initialQuantity: item.stockLevel,
         storageLocation: 'Rayon Principal A1',
         quarantineStatus: 'DISPONIBLE',
-        createdAt: serverTimestamp(),
+        createdAt: new Date().toISOString(),
       });
     }
 
-    // 2. Seed initial Suppliers
     const initialSuppliers = [
       { id: 'sup-sanofi', name: 'Sanofi Distribution Afrique', country: 'RDC / France', phone: '+243 81 400 1122', delay: '48h', rating: '98%', status: 'Agréé Ministère' },
       { id: 'sup-denk', name: 'Denk Pharma RDC SARL', country: 'Allemagne / Kinshasa', phone: '+243 99 700 2233', delay: '24h', rating: '99%', status: 'Fournisseur Certifié' },
@@ -306,9 +284,9 @@ export const seedDatabase = async (siteId: string) => {
       { id: 'sup-innotech', name: 'Innotech International', country: 'France', phone: '+33 1 46 15 29 00', delay: '5 jours', rating: '95%', status: 'Laboratoire Officiel' },
     ];
     for (const sup of initialSuppliers) {
-      await setDoc(doc(db, 'sites', siteId, 'suppliers', sup.id), sup, { merge: true });
+      await setErpDoc(siteId, 'suppliers', sup.id, sup, true);
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `sites/${siteId}`);
+    throw new Error(formatReadableError(error));
   }
 };

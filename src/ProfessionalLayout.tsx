@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import {
   ShoppingCart,
   Package,
@@ -14,39 +14,61 @@ import {
   Cpu,
   Wifi,
   Store,
+  Menu,
+  X,
+  Palette,
+  Sun,
+  Moon,
+  Check,
 } from 'lucide-react';
-import { db } from './firebase';
-import { collection, doc, onSnapshot } from 'firebase/firestore';
+import { subscribeCollection, subscribeErpSettingsDoc } from './lib/erpDb';
 
 import Sales from './Sales';
-import Inventory from './Inventory';
-import Dashboard from './Dashboard';
-import Procurement from './Procurement';
-import ExpiryManagement from './ExpiryManagement';
-import AuditTrail from './AuditTrail';
-import InvoicesAndCredits from './InvoicesAndCredits';
-import PatientsAndPrescriptions from './PatientsAndPrescriptions';
-import Settings from './Settings';
+
+const Inventory = lazy(() => import('./Inventory'));
+const Dashboard = lazy(() => import('./Dashboard'));
+const Procurement = lazy(() => import('./Procurement'));
+const ExpiryManagement = lazy(() => import('./ExpiryManagement'));
+const AuditTrail = lazy(() => import('./AuditTrail'));
+const InvoicesAndCredits = lazy(() => import('./InvoicesAndCredits'));
+const PatientsAndPrescriptions = lazy(() => import('./PatientsAndPrescriptions'));
+const Settings = lazy(() => import('./Settings'));
 
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
+import { useTheme, THEME_OPTIONS } from './ThemeContext';
 import { useNavigate } from 'react-router-dom';
-import { OperationType, handleFirestoreError, formatReadableError } from './firestoreUtils';
+import { formatReadableError } from './firestoreUtils';
+
+type TabId =
+  | 'sales'
+  | 'inventory'
+  | 'purchases'
+  | 'invoices'
+  | 'credits'
+  | 'patients'
+  | 'dashboard'
+  | 'expiry'
+  | 'audit'
+  | 'settings';
 
 export default function ProfessionalLayout() {
   const { authReady, firebaseUser, currentUser, logout, switchRole } = useAuth();
   const { showToast } = useToast();
+  const { theme, setTheme, themeMeta, isLight } = useTheme();
   const navigate = useNavigate();
   const siteId = currentUser?.siteId || 'site1';
 
-  const [activeTab, setActiveTab] = useState<
-    'sales' | 'inventory' | 'purchases' | 'invoices' | 'credits' | 'patients' | 'dashboard' | 'expiry' | 'audit' | 'settings'
-  >('sales');
+  const [activeTab, setActiveTab] = useState<TabId>('sales');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [exchangeRate, setExchangeRate] = useState(2230);
   const [companyName, setCompanyName] = useState('SHEKINAH PHARMA');
   const [companyAddress, setCompanyAddress] = useState('Av. du Commerce N° 124, Gombe · Lubumbashi, RDC');
   const [alertCount, setAlertCount] = useState(0);
+  const [activeDbEngine, setActiveDbEngine] = useState<string>('postgres_local');
+  const [interSiteSyncEnabled, setInterSiteSyncEnabled] = useState<boolean>(true);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -55,58 +77,76 @@ export default function ProfessionalLayout() {
     return () => clearInterval(timer);
   }, []);
 
-  // Listen to active inventory alerts & ERP settings once authenticated
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    const applyDbSettings = (dbSettings: any) => {
+      if (!dbSettings) return;
+      if ((dbSettings.schemaVersion || 0) >= 2 && dbSettings.activeEngine) {
+        setActiveDbEngine(dbSettings.activeEngine);
+      }
+      if (typeof dbSettings.firebaseInterSiteSyncEnabled === 'boolean') {
+        setInterSiteSyncEnabled(dbSettings.firebaseInterSiteSyncEnabled);
+      }
+    };
 
-    const invRef = collection(db, 'sites', siteId, 'inventory');
-    const unsubInv = onSnapshot(
-      invRef,
-      (snap) => {
-        const count = snap.docs.filter((d) => {
-          const data = d.data();
-          return (data.stockLevel || 0) < (data.minStock || 5);
-        }).length;
+    try {
+      const savedLocal = localStorage.getItem('pharmaflow_erp_settings');
+      if (savedLocal) {
+        const parsed = JSON.parse(savedLocal);
+        applyDbSettings(parsed?.database);
+      }
+    } catch {
+      // ignore parse errors
+    }
+
+    const handleSettingsUpdated = (e: Event) => {
+      const customEv = e as CustomEvent;
+      applyDbSettings(customEv.detail?.database);
+    };
+    window.addEventListener('shekinah:settings-updated', handleSettingsUpdated);
+    return () => window.removeEventListener('shekinah:settings-updated', handleSettingsUpdated);
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !currentUser) return;
+
+    const unsubInv = subscribeCollection(
+      siteId,
+      'inventory',
+      (items) => {
+        const count = items.filter((data) => (data.stockLevel || 0) < (data.minStock || 5)).length;
         setAlertCount(count);
       },
       (err) => {
         showToast(formatReadableError(err), 'error');
-        try {
-          handleFirestoreError(err, OperationType.LIST, `sites/${siteId}/inventory`);
-        } catch {
-          // logged
-        }
       }
     );
 
-    const unsubSettings = onSnapshot(
-      doc(db, 'settings', 'config'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data?.financial?.exchangeRateUSDToCDF) {
-            setExchangeRate(Number(data.financial.exchangeRateUSDToCDF));
-          }
-          if (data?.general?.companyName) {
-            setCompanyName(data.general.companyName);
-          }
-          if (data?.general?.address) {
-            setCompanyAddress(`${data.general.address}${data.general.city ? ` · ${data.general.city}` : ''}`);
-          }
-        }
-      },
-      () => {
-        // settings doc might not exist yet before first save
+    const unsubSettings = subscribeErpSettingsDoc((data) => {
+      if (data?.financial?.exchangeRateUSDToCDF) {
+        setExchangeRate(Number(data.financial.exchangeRateUSDToCDF));
       }
-    );
+      if (data?.general?.companyName) {
+        setCompanyName(data.general.companyName);
+      }
+      if (data?.general?.address) {
+        setCompanyAddress(`${data.general.address}${data.general.city ? ` · ${data.general.city}` : ''}`);
+      }
+      if ((data?.database?.schemaVersion || 0) >= 2 && data?.database?.activeEngine) {
+        setActiveDbEngine(data.database.activeEngine);
+      }
+      if (typeof data?.database?.firebaseInterSiteSyncEnabled === 'boolean') {
+        setInterSiteSyncEnabled(data.database.firebaseInterSiteSyncEnabled);
+      }
+    });
 
     return () => {
       unsubInv();
       unsubSettings();
     };
-  }, [authReady, firebaseUser, siteId, showToast]);
+  }, [authReady, currentUser, siteId, showToast]);
 
   const handleLogout = async () => {
+    setMobileMenuOpen(false);
     await logout();
     navigate('/login');
   };
@@ -128,76 +168,116 @@ export default function ProfessionalLayout() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const navItems = [
-    { id: 'sales', label: 'Caisse Rapide', shortcut: 'F2', icon: ShoppingCart },
-    { id: 'inventory', label: 'Stock & Articles', shortcut: 'F3', icon: Package, badge: alertCount },
-    { id: 'purchases', label: 'Achats (PUMP)', shortcut: 'F4', icon: ShoppingBag },
-    { id: 'invoices', label: 'Factures Ventes', shortcut: 'F5', icon: FileText },
-    { id: 'credits', label: 'Crédits Clients', shortcut: 'F6', icon: CreditCard },
-    { id: 'patients', label: 'Patients & Ordonnances', shortcut: 'F7', icon: Layers },
-    { id: 'dashboard', label: 'Tableau de Bord', shortcut: 'F8', icon: BarChart3 },
-    { id: 'expiry', label: 'Péremptions (Lots)', shortcut: 'F9', icon: Clock },
-    { id: 'audit', label: 'Traçabilité (Audit)', shortcut: 'F10', icon: ShieldCheck },
-    { id: 'settings', label: 'Paramètres ERP', shortcut: 'F11', icon: SettingsIcon },
+  const navItems: Array<{
+    id: TabId;
+    label: string;
+    shortLabel: string;
+    shortcut: string;
+    icon: any;
+    badge?: number;
+  }> = [
+    { id: 'sales', label: 'Caisse Rapide', shortLabel: 'Caisse', shortcut: 'F2', icon: ShoppingCart },
+    { id: 'inventory', label: 'Stock & Articles', shortLabel: 'Stock', shortcut: 'F3', icon: Package, badge: alertCount },
+    { id: 'purchases', label: 'Achats (PUMP)', shortLabel: 'Achats', shortcut: 'F4', icon: ShoppingBag },
+    { id: 'invoices', label: 'Factures Ventes', shortLabel: 'Factures', shortcut: 'F5', icon: FileText },
+    { id: 'credits', label: 'Crédits Clients', shortLabel: 'Crédits', shortcut: 'F6', icon: CreditCard },
+    { id: 'patients', label: 'Patients & Ordonnances', shortLabel: 'Patients', shortcut: 'F7', icon: Layers },
+    { id: 'dashboard', label: 'Tableau de Bord', shortLabel: 'Stats', shortcut: 'F8', icon: BarChart3 },
+    { id: 'expiry', label: 'Péremptions (Lots)', shortLabel: 'Lots', shortcut: 'F9', icon: Clock },
+    { id: 'audit', label: 'Traçabilité (Audit)', shortLabel: 'Audit', shortcut: 'F10', icon: ShieldCheck },
+    { id: 'settings', label: 'Paramètres ERP', shortLabel: 'Réglages', shortcut: 'F11', icon: SettingsIcon },
   ];
 
-  const shortRoleBadge =
-    currentUser?.role === 'super_admin'
-      ? 'ADMIN'
-      : currentUser?.role === 'pharmacist'
-      ? 'PHARMACIEN'
-      : currentUser?.role === 'cashier'
-      ? 'CAISSE'
-      : currentUser?.role === 'stock_manager'
-      ? 'STOCK'
-      : 'FINANCE';
+  const engineLabel =
+    activeDbEngine === 'postgres_local'
+      ? 'PostgreSQL Local'
+      : activeDbEngine === 'cloud_sql_postgres'
+      ? 'PostgreSQL Cloud SQL'
+      : activeDbEngine === 'sqlite_local'
+      ? 'SQLite Local'
+      : 'Firestore Cloud';
+
+  const syncLabel =
+    activeDbEngine === 'cloud_sql_postgres' || activeDbEngine === 'firestore_hybrid'
+      ? 'Cloud En Ligne Actif'
+      : interSiteSyncEnabled
+      ? 'Sync En Ligne : Active'
+      : 'Mode 100% Local';
+
+  const selectTab = (tab: TabId) => {
+    setActiveTab(tab);
+    setMobileMenuOpen(false);
+  };
+
+  const activeNavMeta = navItems.find((n) => n.id === activeTab);
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#070b14] text-slate-100 overflow-hidden font-sans select-none">
+    <div className="flex flex-col h-[100dvh] w-full bg-[#070b14] text-slate-100 overflow-hidden font-sans select-none">
       {/* 1. TOP HEADER */}
-      <header className="h-[70px] bg-[#090d18] border-b border-slate-800/90 px-4 md:px-6 flex items-center justify-between shrink-0 z-20">
-        {/* Left: Brand Identity & Location */}
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-600/30">
-            <Store size={22} className="stroke-[2.5]" />
+      <header className="h-14 md:h-[68px] bg-[#090d18] border-b border-slate-800/90 px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-3 shrink-0 z-30">
+        {/* Left: Hamburger (Mobile) + Brand Identity */}
+        <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Ouvrir le menu ERP"
+            className="md:hidden min-w-[40px] min-h-[40px] rounded-xl bg-slate-900 border border-slate-800 text-slate-200 flex items-center justify-center hover:bg-slate-800 cursor-pointer shrink-0"
+          >
+            <Menu size={20} />
+          </button>
+
+          <div className="w-9 h-9 md:w-11 md:h-11 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-600/30 shrink-0">
+            <Store size={19} className="md:w-[22px] md:h-[22px] stroke-[2.5]" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-extrabold text-white text-base tracking-tight">{companyName}</span>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30 tracking-wider">
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-extrabold text-white text-sm md:text-base tracking-tight truncate">
+                {companyName}
+              </span>
+              <span className="hidden sm:inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30 tracking-wider whitespace-nowrap shrink-0">
                 {currentUser?.siteName || 'KINSHASA / CENTRALE'}
               </span>
             </div>
-            <div className="text-[11px] text-slate-400 flex items-center gap-2">
-              <span>{companyAddress}</span>
+            <div className="md:hidden text-[11px] text-slate-400 truncate">
+              {activeNavMeta?.label} · 1$ = {exchangeRate.toLocaleString()} FC
+            </div>
+            <div className="hidden md:flex text-[11px] text-slate-400 items-center gap-2 truncate max-w-[260px] xl:max-w-none">
+              <span className="truncate">{companyAddress}</span>
             </div>
           </div>
         </div>
 
-        {/* Center: System Status Widgets */}
-        <div className="hidden lg:flex items-center gap-3">
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0e1627] border border-slate-800 rounded-lg text-xs font-mono text-slate-300">
-            <Cpu size={14} className="text-blue-400" />
+        {/* Center: System Status Widgets (Desktop & Large Tablets) */}
+        <div className="hidden lg:flex items-center gap-2 xl:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 bg-[#0e1627] border border-slate-800 rounded-lg text-xs font-mono text-slate-300 whitespace-nowrap">
+            <Cpu size={14} className="text-blue-400 shrink-0" />
             <span>
-              Base : <strong className="text-emerald-400 font-semibold">Firestore Cloud</strong>
+              Base : <strong className="text-emerald-400 font-semibold">{engineLabel}</strong>
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/25 rounded-lg text-xs font-bold text-emerald-400">
+          <div
+            className={`hidden xl:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border whitespace-nowrap ${
+              activeDbEngine === 'cloud_sql_postgres' || activeDbEngine === 'firestore_hybrid' || interSiteSyncEnabled
+                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
+                : 'bg-slate-800/60 border-slate-700 text-slate-300'
+            }`}
+          >
             <Wifi size={14} />
-            <span>Synchro Cloud Active</span>
+            <span>{syncLabel}</span>
           </div>
 
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0e1627] border border-slate-800 rounded-lg text-xs font-mono text-slate-200">
+          <div className="hidden 2xl:flex items-center gap-1.5 px-3 py-1.5 bg-[#0e1627] border border-slate-800 rounded-lg text-xs font-mono text-slate-200 whitespace-nowrap tabular-nums">
             <Clock size={14} className="text-slate-400" />
             <span>{currentTime}</span>
           </div>
 
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-[#0f172a] border border-blue-500/30 rounded-lg text-xs">
+          <div className="flex items-center gap-2 px-2.5 xl:px-3 py-1.5 bg-[#0f172a] border border-blue-500/30 rounded-lg text-xs whitespace-nowrap">
             <span className="w-5 h-5 rounded bg-blue-600/20 text-blue-400 flex items-center justify-center font-bold text-[10px] font-mono">
               $
             </span>
-            <div className="text-[11px] leading-tight font-mono">
+            <div className="text-[11px] leading-tight font-mono tabular-nums">
               <span className="text-slate-400 block text-[9px] uppercase">TAUX DU JOUR</span>
               <span className="font-bold text-white">
                 1 USD = <span className="text-emerald-400">{exchangeRate.toLocaleString()} CDF</span>
@@ -206,15 +286,93 @@ export default function ProfessionalLayout() {
           </div>
         </div>
 
-        {/* Right: Authenticated User Pill & Logout Button */}
-        <div className="flex items-center gap-3">
-          <div className="hidden sm:flex items-center gap-2.5 px-3.5 py-1.5 bg-gradient-to-r from-amber-500/10 to-transparent border border-amber-500/30 rounded-xl">
-            <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center font-bold text-xs uppercase">
+        {/* Right: Color Mode Picker, User Pill & Logout */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {/* Sélecteur de Mode Couleur Rapide */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setThemeMenuOpen((prev) => !prev)}
+              aria-label="Choisir le mode couleur"
+              title={`Mode couleur actif : ${themeMeta.name}`}
+              className="flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] sm:min-h-0 px-2 sm:px-2.5 py-2 bg-[#0e1627] hover:bg-slate-800 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 transition-all cursor-pointer"
+            >
+              {isLight ? (
+                <Sun size={15} className="text-amber-500 shrink-0" />
+              ) : (
+                <Palette size={15} className="text-blue-400 shrink-0" />
+              )}
+              <span className="hidden xl:inline">{themeMeta.shortName}</span>
+            </button>
+
+            {themeMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setThemeMenuOpen(false)}
+                />
+                <div className="absolute right-0 mt-2 w-72 bg-[#0c1222] border border-slate-800 rounded-2xl shadow-2xl p-2.5 z-50 space-y-1.5">
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-800/80">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Mode Couleur &amp; Texte
+                    </span>
+                    <span className="text-[10px] font-mono text-blue-400">
+                      {themeMeta.isLight ? 'Jour' : 'Nuit'}
+                    </span>
+                  </div>
+                  {THEME_OPTIONS.map((opt) => {
+                    const selected = opt.id === theme;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setTheme(opt.id);
+                          setThemeMenuOpen(false);
+                          showToast(`Mode couleur « ${opt.name} » activé.`, 'info');
+                        }}
+                        className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left text-xs transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-blue-600 text-white font-bold shadow-md shadow-blue-600/20'
+                            : 'text-slate-200 hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-extrabold shrink-0"
+                            style={{
+                              backgroundColor: opt.preview.card,
+                              borderColor: opt.preview.border,
+                              color: opt.preview.textPrimary,
+                            }}
+                          >
+                            Aa
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate">{opt.name}</div>
+                            <div className={`text-[10px] truncate ${selected ? 'text-blue-100' : 'text-slate-400'}`}>
+                              {opt.isLight ? 'Fond clair · Texte foncé' : 'Fond sombre · Texte adapté'}
+                            </div>
+                          </div>
+                        </div>
+                        {selected && <Check size={15} className="shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="hidden md:flex items-center gap-2 px-3 py-1.5 bg-gradient-to-r from-amber-500/10 to-transparent border border-amber-500/30 rounded-xl">
+            <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center font-bold text-xs uppercase shrink-0">
               {(currentUser?.displayName || 'AD').slice(0, 2)}
             </div>
             <div className="text-left text-xs leading-tight">
               <div className="flex items-center gap-1.5">
-                <span className="font-bold text-white">{currentUser?.displayName || 'Opérateur'}</span>
+                <span className="font-bold text-white max-w-[110px] truncate">
+                  {currentUser?.displayName || 'Opérateur'}
+                </span>
                 <select
                   value={currentUser?.role || 'super_admin'}
                   onChange={(e) => {
@@ -224,32 +382,36 @@ export default function ProfessionalLayout() {
                   aria-label="Changer de rôle actif"
                   className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 focus:outline-none cursor-pointer"
                 >
-                  <option value="super_admin" className="bg-slate-900 text-white">{shortRoleBadge === 'ADMIN' ? 'ADMIN' : 'SUPER ADMIN'}</option>
+                  <option value="super_admin" className="bg-slate-900 text-white">ADMIN</option>
                   <option value="pharmacist" className="bg-slate-900 text-white">PHARMACIEN</option>
                   <option value="cashier" className="bg-slate-900 text-white">CAISSE</option>
                   <option value="stock_manager" className="bg-slate-900 text-white">STOCK</option>
                   <option value="accountant" className="bg-slate-900 text-white">FINANCE</option>
                 </select>
               </div>
-              <div className="text-[10px] text-emerald-400 flex items-center gap-1 mt-0.5">
-                <ShieldCheck size={11} /> {firebaseUser?.email || currentUser?.email || 'Session Cloud Vérifiée'}
+              <div className="hidden xl:flex text-[10px] text-emerald-400 items-center gap-1 mt-0.5">
+                <ShieldCheck size={11} />{' '}
+                {firebaseUser?.email ||
+                  (currentUser?.authMode === 'local'
+                    ? `${currentUser.email} · Poste Local`
+                    : currentUser?.email || 'Session Vérifiée')}
               </div>
             </div>
           </div>
 
           <button
             onClick={handleLogout}
-            className="flex items-center gap-1.5 px-3 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-xl text-xs font-bold transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-xl text-xs font-bold transition-all cursor-pointer"
             title="Déconnexion sécurisée"
           >
-            <LogOut size={15} />
+            <LogOut size={16} />
             <span className="hidden sm:inline">Déconnexion</span>
           </button>
         </div>
       </header>
 
-      {/* 2. NAVIGATION BAR */}
-      <nav className="h-[52px] bg-[#0c1220] border-b border-slate-800/90 px-4 md:px-6 flex items-center gap-1.5 overflow-x-auto shrink-0 z-10 scrollbar-none">
+      {/* 2. DESKTOP / TABLET HORIZONTAL NAVIGATION BAR (md+) */}
+      <nav className="hidden md:flex h-[50px] bg-[#0c1220] border-b border-slate-800/90 px-4 lg:px-6 items-center gap-1.5 overflow-x-auto shrink-0 z-20 scrollbar-none">
         {navItems.map((item) => {
           const isActive = activeTab === item.id;
           const Icon = item.icon;
@@ -257,8 +419,8 @@ export default function ProfessionalLayout() {
           return (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id as any)}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+              onClick={() => selectTab(item.id)}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                 isActive
                   ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
                   : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
@@ -269,7 +431,7 @@ export default function ProfessionalLayout() {
 
               {item.badge !== undefined && item.badge > 0 && (
                 <span
-                  className={`text-[10px] font-extrabold px-1.5 py-0.2 rounded-full ${
+                  className={`text-[10px] font-extrabold px-1.5 py-0.2 rounded-full tabular-nums ${
                     isActive ? 'bg-rose-500 text-white' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
                   }`}
                 >
@@ -279,7 +441,7 @@ export default function ProfessionalLayout() {
 
               {item.shortcut && (
                 <span
-                  className={`text-[9px] font-mono px-1 py-0.2 rounded font-normal ml-0.5 ${
+                  className={`hidden xl:inline-block text-[9px] font-mono px-1 py-0.2 rounded font-normal ml-0.5 ${
                     isActive ? 'bg-blue-700 text-blue-100' : 'bg-slate-800 text-slate-400'
                   }`}
                 >
@@ -291,20 +453,228 @@ export default function ProfessionalLayout() {
         })}
       </nav>
 
-      {/* 3. ACTIVE VIEWPORT */}
-      <main className="flex-1 overflow-y-auto bg-[#070b14] relative">
-        {activeTab === 'sales' && <Sales />}
-        {activeTab === 'inventory' && <Inventory />}
-        {activeTab === 'dashboard' && <Dashboard />}
-        {activeTab === 'purchases' && <Procurement />}
-        {(activeTab === 'invoices' || activeTab === 'credits') && (
-          <InvoicesAndCredits initialTab={activeTab === 'credits' ? 'credits' : 'invoices'} />
-        )}
-        {activeTab === 'patients' && <PatientsAndPrescriptions />}
-        {activeTab === 'expiry' && <ExpiryManagement />}
-        {activeTab === 'audit' && <AuditTrail />}
-        {activeTab === 'settings' && <Settings />}
+      {/* 3. MOBILE SLIDE-OVER NAVIGATION DRAWER (< md) */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 md:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 w-[85vw] max-w-[320px] h-full bg-[#090d18] border-r border-slate-800 flex flex-col justify-between overflow-y-auto p-4 pb-safe shadow-2xl">
+            <div className="space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center text-white shrink-0">
+                    <Store size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-sm text-white truncate">{companyName}</div>
+                    <div className="text-[10px] text-blue-400 truncate">
+                      {currentUser?.siteName || 'KINSHASA / CENTRALE'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="Fermer le menu"
+                  className="min-w-[36px] min-h-[36px] rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              {/* System Info Summary */}
+              <div className="p-3 rounded-xl bg-[#0e1627] border border-slate-800 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Base active</span>
+                  <span className="font-mono font-bold text-emerald-400">{engineLabel}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Synchronisation</span>
+                  <span className="font-semibold text-blue-300">{syncLabel}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Taux du jour</span>
+                  <span className="font-mono font-bold text-white tabular-nums">
+                    1 $ = {exchangeRate.toLocaleString()} CDF
+                  </span>
+                </div>
+              </div>
+
+              {/* Role Switcher */}
+              <div className="p-3 rounded-xl bg-[#0c1222] border border-slate-800 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-white truncate">{currentUser?.displayName || 'Opérateur'}</span>
+                  <span className="text-[10px] text-emerald-400 font-mono">
+                    {currentUser?.authMode === 'local' ? 'Poste Local' : 'Google Cloud'}
+                  </span>
+                </div>
+                <select
+                  value={currentUser?.role || 'super_admin'}
+                  onChange={(e) => {
+                    switchRole(e.target.value);
+                    showToast('Profil opérationnel mis à jour.', 'info');
+                  }}
+                  aria-label="Changer de rôle actif"
+                  className="w-full min-h-[38px] bg-[#080d1a] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-amber-300 focus:outline-none"
+                >
+                  <option value="super_admin">SUPER ADMIN</option>
+                  <option value="pharmacist">PHARMACIEN TITULAIRE</option>
+                  <option value="cashier">CAISSIER COMPTOIR</option>
+                  <option value="stock_manager">GESTIONNAIRE STOCK</option>
+                  <option value="accountant">COMPTABLE / FINANCE</option>
+                </select>
+              </div>
+
+              {/* Sélecteur Mode Couleur Mobile */}
+              <div className="p-3 rounded-xl bg-[#0c1222] border border-slate-800 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-white flex items-center gap-1.5">
+                    {isLight ? <Sun size={14} className="text-amber-500" /> : <Moon size={14} className="text-blue-400" />}
+                    <span>Mode Couleur</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">{themeMeta.shortName}</span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {THEME_OPTIONS.map((opt) => {
+                    const selected = opt.id === theme;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.name}
+                        onClick={() => {
+                          setTheme(opt.id);
+                          showToast(`Mode couleur « ${opt.name} » activé.`, 'info');
+                        }}
+                        className={`h-9 rounded-lg border flex items-center justify-center text-[11px] font-extrabold transition-all cursor-pointer ${
+                          selected ? 'ring-2 ring-blue-500 scale-105' : 'opacity-85 hover:opacity-100'
+                        }`}
+                        style={{
+                          backgroundColor: opt.preview.card,
+                          borderColor: opt.preview.border,
+                          color: opt.preview.textPrimary,
+                        }}
+                      >
+                        Aa
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* All 10 ERP Modules */}
+              <div className="space-y-1">
+                {navItems.map((item) => {
+                  const isActive = activeTab === item.id;
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => selectTab(item.id)}
+                      className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
+                          : 'text-slate-300 hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon size={17} className={isActive ? 'text-white' : 'text-slate-400'} />
+                        <span>{item.label}</span>
+                      </span>
+                      {item.badge !== undefined && item.badge > 0 && (
+                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-rose-500 text-white tabular-nums">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <button
+              onClick={handleLogout}
+              className="mt-4 w-full min-h-[44px] flex items-center justify-center gap-2 px-3 py-2.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-xl text-xs font-bold cursor-pointer"
+            >
+              <LogOut size={16} />
+              <span>Déconnexion Sécurisée</span>
+            </button>
+          </aside>
+        </div>
+      )}
+
+      {/* 4. ACTIVE VIEWPORT */}
+      <main className="flex-1 min-h-0 overflow-y-auto bg-[#070b14] relative">
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center h-64 text-xs text-slate-400 gap-2.5">
+              <div className="w-5 h-5 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+              <span>Chargement du module...</span>
+            </div>
+          }
+        >
+          {activeTab === 'sales' && <Sales />}
+          {activeTab === 'inventory' && <Inventory />}
+          {activeTab === 'dashboard' && <Dashboard />}
+          {activeTab === 'purchases' && <Procurement />}
+          {(activeTab === 'invoices' || activeTab === 'credits') && (
+            <InvoicesAndCredits initialTab={activeTab === 'credits' ? 'credits' : 'invoices'} />
+          )}
+          {activeTab === 'patients' && <PatientsAndPrescriptions />}
+          {activeTab === 'expiry' && <ExpiryManagement />}
+          {activeTab === 'audit' && <AuditTrail />}
+          {activeTab === 'settings' && <Settings />}
+        </Suspense>
       </main>
+
+      {/* 5. MOBILE BOTTOM THUMB-ZONE TAB BAR (< md) */}
+      <nav
+        aria-label="Navigation rapide mobile"
+        className="md:hidden shrink-0 z-30 bg-[#090d18]/95 backdrop-blur-md border-t border-slate-800 pb-safe"
+      >
+        <div className="grid grid-cols-5 h-14 items-center">
+          {[
+            { id: 'sales' as TabId, label: 'Caisse', icon: ShoppingCart },
+            { id: 'inventory' as TabId, label: 'Stock', icon: Package, badge: alertCount },
+            { id: 'invoices' as TabId, label: 'Factures', icon: FileText },
+            { id: 'dashboard' as TabId, label: 'Stats', icon: BarChart3 },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => selectTab(tab.id)}
+                className={`relative flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold transition-colors cursor-pointer ${
+                  isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon size={19} />
+                <span className="truncate max-w-[60px]">{tab.label}</span>
+                {tab.badge !== undefined && tab.badge > 0 && (
+                  <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                    {tab.badge > 99 ? '99+' : tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className={`flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold transition-colors cursor-pointer ${
+              ['purchases', 'credits', 'patients', 'expiry', 'audit', 'settings'].includes(activeTab)
+                ? 'text-blue-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Menu size={19} />
+            <span>Menu</span>
+          </button>
+        </div>
+      </nav>
     </div>
   );
 }

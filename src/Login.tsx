@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { useAuth } from './AuthContext';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -11,16 +11,27 @@ import {
   Cpu,
   Wifi,
   AlertCircle,
+  Database,
+  Palette,
+  Check,
 } from 'lucide-react';
+import { getEngineDisplayLabel, getErpDbConfig } from './lib/erpDb';
+import { useTheme, THEME_OPTIONS } from './ThemeContext';
 
 export default function Login() {
   const { loginWithGoogle, loginAsRole, loading } = useAuth();
+  const { theme, setTheme, themeMeta } = useTheme();
   const navigate = useNavigate();
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('Admin@2026');
   const [selectedRole, setSelectedRole] = useState('super_admin');
   const [errorMsg, setErrorMsg] = useState('');
+
+  const dbConfig = useMemo(() => getErpDbConfig(), []);
+  const engineLabel = useMemo(() => getEngineDisplayLabel(dbConfig.activeEngine), [dbConfig.activeEngine]);
+  const isFirestorePrimary = dbConfig.activeEngine === 'firestore_hybrid';
 
   const roles = [
     { id: 'super_admin', label: 'Super Admin / Architecte', desc: 'Accès système intégral et supervision' },
@@ -59,24 +70,13 @@ export default function Login() {
     try {
       await loginAsRole(
         selectedRole,
-        username === 'admin' ? 'Architecte Système' : username
+        username.trim().toLowerCase() === 'admin' ? 'Architecte Système' : username.trim(),
+        username.trim(),
+        password.trim()
       );
       navigate('/');
     } catch (err: any) {
-      const code = err?.code || '';
-      const msg = err?.message || '';
-      if (
-        code === 'auth/operation-not-allowed' ||
-        code === 'auth/admin-restricted-operation' ||
-        msg.includes('admin-restricted-operation') ||
-        msg.includes('operation-not-allowed')
-      ) {
-        setErrorMsg(
-          'La base Cloud Firestore requiert une authentification Google active. Cliquez sur « Se connecter avec Google (Production Cloud) » ci-dessus.'
-        );
-      } else {
-        setErrorMsg(msg || 'Erreur lors de la connexion Firebase.');
-      }
+      setErrorMsg(err?.message || 'Identifiant ou mot de passe incorrect.');
     }
   };
 
@@ -95,49 +95,136 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen w-screen bg-[#070b14] text-slate-100 flex flex-col justify-between font-sans select-none">
+    <div className="min-h-[100dvh] w-full bg-[#070b14] text-slate-100 flex flex-col justify-between font-sans select-none overflow-x-hidden">
       {/* Top Banner System Status */}
-      <header className="h-14 border-b border-slate-800/80 px-6 flex items-center justify-between bg-[#090d18]">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold">
+      <header className="min-h-[56px] border-b border-slate-800/80 px-4 sm:px-6 py-2 flex items-center justify-between gap-3 bg-[#090d18]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold shrink-0">
             <Store size={18} />
           </div>
-          <span className="font-extrabold text-sm tracking-tight text-white">
+          <span className="font-extrabold text-sm tracking-tight text-white truncate">
             SHEKINAH PHARMA
           </span>
-          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30">
-            SYSTEM ERP V2.4
+          <span className="hidden min-[400px]:inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30 whitespace-nowrap shrink-0">
+            ERP V2.4
           </span>
         </div>
 
-        <div className="hidden sm:flex items-center gap-3 text-xs font-mono">
-          <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/20 rounded-md text-emerald-400">
-            <Wifi size={13} />
-            <span>Firestore Cloud + Cache IndexedDB</span>
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div className="hidden md:flex items-center gap-2.5 text-xs font-mono shrink-0">
+            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/20 rounded-md text-emerald-400 whitespace-nowrap">
+              <Wifi size={13} />
+              <span>
+                {engineLabel} ·{' '}
+                {isFirestorePrimary
+                  ? 'Cloud Direct'
+                  : dbConfig.firebaseInterSiteSyncEnabled
+                  ? 'Sync En Ligne Active'
+                  : 'Mode 100% Local'}
+              </span>
+            </div>
+            <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 bg-slate-900 border border-slate-800 rounded-md text-slate-400 whitespace-nowrap">
+              <Cpu size={13} className="text-blue-400" />
+              <span>Chiffrement AES-256</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 px-2.5 py-1 bg-slate-900 border border-slate-800 rounded-md text-slate-400">
-            <Cpu size={13} className="text-blue-400" />
-            <span>Chiffrement AES-256</span>
+
+          <div className="md:hidden text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-1 rounded-md truncate max-w-[120px]">
+            {engineLabel}
+          </div>
+
+          {/* Sélecteur de Mode Couleur */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setThemeMenuOpen((prev) => !prev)}
+              aria-label="Changer le mode couleur"
+              className="min-h-[36px] flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs font-bold text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <Palette size={14} className="text-blue-400 shrink-0" />
+              <span className="hidden sm:inline">{themeMeta.shortName}</span>
+            </button>
+
+            {themeMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setThemeMenuOpen(false)}
+                />
+                <div className="absolute right-0 mt-2 w-64 bg-[#0c1222] border border-slate-800 rounded-xl shadow-2xl p-2 z-50 space-y-1">
+                  <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Mode Couleur &amp; Texte
+                  </div>
+                  {THEME_OPTIONS.map((opt) => {
+                    const selected = opt.id === theme;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setTheme(opt.id);
+                          setThemeMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-blue-600 text-white font-bold'
+                            : 'text-slate-200 hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-7 h-7 rounded-lg border flex items-center justify-center text-[10px] font-extrabold shrink-0"
+                            style={{
+                              backgroundColor: opt.preview.card,
+                              borderColor: opt.preview.border,
+                              color: opt.preview.textPrimary,
+                            }}
+                          >
+                            Aa
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate">{opt.name}</div>
+                            <div className={`text-[10px] truncate ${selected ? 'text-blue-100' : 'text-slate-400'}`}>
+                              {opt.isLight ? 'Fond clair · Texte foncé' : 'Fond sombre · Texte clair'}
+                            </div>
+                          </div>
+                        </div>
+                        {selected && <Check size={14} className="shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </header>
 
       {/* Main Login Box */}
-      <div className="flex-1 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-[#0c1222] border border-slate-800/90 rounded-2xl shadow-2xl p-7 relative overflow-hidden">
+      <div className="flex-1 flex items-center justify-center px-3 py-5 sm:p-6">
+        <div className="w-full max-w-md bg-[#0c1222] border border-slate-800/90 rounded-2xl shadow-2xl p-5 sm:p-7 relative overflow-hidden">
           <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-blue-600 via-emerald-500 to-blue-600"></div>
 
           <div className="text-center mb-5">
-            <div className="w-14 h-14 rounded-2xl bg-blue-600/10 border border-blue-500/30 text-blue-400 mx-auto flex items-center justify-center mb-3">
-              <ShieldCheck size={28} />
+            <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-blue-600/10 border border-blue-500/30 text-blue-400 mx-auto flex items-center justify-center mb-3">
+              <ShieldCheck size={26} />
             </div>
-            <h1 className="text-xl font-extrabold text-white tracking-tight">
+            <h1 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">
               Connexion Sécurisée SHEKINAH PHARMA
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              Authentification requise pour l'accès en lecture/écriture aux modules ERP
+              Moteur actif : <strong className="text-emerald-400">{engineLabel}</strong>
             </p>
           </div>
+
+          {isFirestorePrimary && (
+            <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] flex items-start gap-2">
+              <Database size={15} className="shrink-0 mt-0.5 text-amber-400" />
+              <span>
+                Google Cloud Firestore est sélectionné comme moteur principal : utilisez « Se connecter avec Google » pour la synchro Cloud directe, ou ouvrez une session locale et basculez vers PostgreSQL / SQLite dans Paramètres.
+              </span>
+            </div>
+          )}
 
           {errorMsg && (
             <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
@@ -154,7 +241,7 @@ export default function Login() {
             <select
               value={selectedRole}
               onChange={(e) => handleQuickSelect(e.target.value)}
-              className="w-full bg-[#090d18] border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none cursor-pointer"
+              className="w-full min-h-[42px] bg-[#090d18] border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-slate-200 focus:border-blue-500 focus:outline-none cursor-pointer"
             >
               {roles.map((r) => (
                 <option key={r.id} value={r.id}>
@@ -164,12 +251,75 @@ export default function Login() {
             </select>
           </div>
 
-          {/* Primary Google Sign-In CTA */}
+          {/* Local Workstation Login Form (Primary for PostgreSQL / SQLite Local) */}
+          <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
+            <div>
+              <label className="block text-slate-300 font-semibold mb-1">
+                Identifiant Utilisateur (Poste Local)
+              </label>
+              <div className="relative flex items-center">
+                <User size={16} className="absolute left-3.5 text-slate-500" />
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="admin ou matricule..."
+                  className="w-full min-h-[42px] bg-[#090d18] border border-slate-800 rounded-xl pl-10 pr-3.5 py-2 text-slate-100 placeholder-slate-600 focus:border-blue-500 focus:outline-none font-mono"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between items-center gap-2 mb-1">
+                <label className="text-slate-300 font-semibold">
+                  Mot de Passe
+                </label>
+                <span className="text-[10px] text-slate-500">Défaut: Admin@2026</span>
+              </div>
+              <div className="relative flex items-center">
+                <Lock size={16} className="absolute left-3.5 text-slate-500" />
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full min-h-[42px] bg-[#090d18] border border-slate-800 rounded-xl pl-10 pr-3.5 py-2 text-slate-100 placeholder-slate-600 focus:border-blue-500 focus:outline-none font-mono"
+                  required
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full min-h-[44px] py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl transition-all shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              {loading ? (
+                <span>Initialisation de la session...</span>
+              ) : (
+                <>
+                  <span>Ouvrir la Session Poste Local</span>
+                  <ArrowRight size={16} />
+                </>
+              )}
+            </button>
+          </form>
+
+          <div className="relative flex items-center justify-center my-4">
+            <div className="border-t border-slate-800 w-full"></div>
+            <span className="bg-[#0c1222] px-2.5 text-[10px] font-bold text-slate-500 uppercase tracking-wider shrink-0 text-center">
+              Ou synchro Cloud Google
+            </span>
+            <div className="border-t border-slate-800 w-full"></div>
+          </div>
+
+          {/* Optional Google Sign-In CTA for Firestore & Inter-Site Cloud Sync */}
           <button
             type="button"
             onClick={handleGoogleLogin}
             disabled={loading}
-            className="w-full py-3 bg-white hover:bg-slate-100 text-slate-900 font-extrabold text-xs rounded-xl transition-all shadow-lg flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50 mb-4"
+            className="w-full min-h-[44px] py-2.5 px-3 bg-white hover:bg-slate-100 text-slate-900 font-extrabold text-xs rounded-xl transition-all shadow-lg flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50"
           >
             <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
               <path
@@ -189,81 +339,19 @@ export default function Login() {
                 d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
               />
             </svg>
-            <span>Se connecter avec Google (Production Cloud)</span>
+            <span className="truncate">Se connecter avec Google (Cloud)</span>
           </button>
-
-          <div className="relative flex items-center justify-center my-4">
-            <div className="border-t border-slate-800 w-full"></div>
-            <span className="bg-[#0c1222] px-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider shrink-0">
-              Ou session poste caisse
-            </span>
-            <div className="border-t border-slate-800 w-full"></div>
-          </div>
-
-          <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
-            <div>
-              <label className="block text-slate-300 font-semibold mb-1">
-                Identifiant Utilisateur
-              </label>
-              <div className="relative flex items-center">
-                <User size={16} className="absolute left-3.5 text-slate-500" />
-                <input
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="admin ou matricule..."
-                  className="w-full bg-[#090d18] border border-slate-800 rounded-xl pl-10 pr-3.5 py-2.5 text-slate-100 placeholder-slate-600 focus:border-blue-500 focus:outline-none font-mono"
-                  required
-                />
-              </div>
-            </div>
-
-            <div>
-              <div className="flex justify-between items-center mb-1">
-                <label className="text-slate-300 font-semibold">
-                  Mot de Passe
-                </label>
-                <span className="text-[10px] text-slate-500">Défaut: Admin@2026</span>
-              </div>
-              <div className="relative flex items-center">
-                <Lock size={16} className="absolute left-3.5 text-slate-500" />
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full bg-[#090d18] border border-slate-800 rounded-xl pl-10 pr-3.5 py-2.5 text-slate-100 placeholder-slate-600 focus:border-blue-500 focus:outline-none font-mono"
-                  required
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl transition-all shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              {loading ? (
-                <span>Initialisation de la session...</span>
-              ) : (
-                <>
-                  <span>Ouvrir la Session Poste Local</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-          </form>
 
           {/* Quick-Access Role Badges */}
           <div className="mt-5 pt-4 border-t border-slate-800/80">
             <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2 text-center">
               PRÉSÉLECTION RAPIDE DU RÔLE
             </span>
-            <div className="grid grid-cols-3 gap-2 text-[10px]">
+            <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2 text-[11px]">
               <button
                 type="button"
                 onClick={() => handleQuickSelect('super_admin')}
-                className={`py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
+                className={`min-h-[38px] py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
                   selectedRole === 'super_admin'
                     ? 'bg-blue-600/20 border-blue-500 text-blue-300 font-bold'
                     : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -274,7 +362,7 @@ export default function Login() {
               <button
                 type="button"
                 onClick={() => handleQuickSelect('pharmacist')}
-                className={`py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
+                className={`min-h-[38px] py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
                   selectedRole === 'pharmacist'
                     ? 'bg-blue-600/20 border-blue-500 text-blue-300 font-bold'
                     : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -285,7 +373,7 @@ export default function Login() {
               <button
                 type="button"
                 onClick={() => handleQuickSelect('cashier')}
-                className={`py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
+                className={`min-h-[38px] py-1.5 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
                   selectedRole === 'cashier'
                     ? 'bg-blue-600/20 border-blue-500 text-blue-300 font-bold'
                     : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -299,8 +387,8 @@ export default function Login() {
       </div>
 
       {/* Footer System Disclaimer */}
-      <footer className="h-10 px-6 border-t border-slate-800/60 bg-[#090d18] flex items-center justify-between text-[11px] text-slate-500">
-        <div>SHEKINAH PHARMA Enterprise · Conforme BPF & Sécurité Médicale</div>
+      <footer className="py-2.5 px-4 sm:px-6 border-t border-slate-800/60 bg-[#090d18] flex flex-col sm:flex-row items-center justify-between gap-1 text-[11px] text-slate-500 text-center sm:text-left pb-safe">
+        <div>SHEKINAH PHARMA Enterprise · Conforme BPF &amp; Sécurité Médicale</div>
         <div className="font-mono text-emerald-400 flex items-center gap-1.5">
           <CheckCircle size={12} /> Système Opérationnel en Production
         </div>

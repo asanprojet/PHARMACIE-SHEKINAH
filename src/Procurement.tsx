@@ -1,18 +1,4 @@
 import { useEffect, useState } from 'react';
-import { db, auth } from './firebase';
-import {
-  collection,
-  onSnapshot,
-  query,
-  addDoc,
-  updateDoc,
-  deleteDoc,
-  doc,
-  serverTimestamp,
-  orderBy,
-  writeBatch,
-  increment,
-} from 'firebase/firestore';
 import {
   Truck,
   AlertTriangle,
@@ -29,14 +15,18 @@ import {
 import Modal from './Modal';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
+import { formatReadableError } from './firestoreUtils';
 import {
-  OperationType,
-  handleFirestoreError,
-  formatReadableError,
-} from './firestoreUtils';
+  createErpDoc,
+  deleteErpDoc,
+  incrementErpDocField,
+  subscribeCollection,
+  toDateValue,
+  updateErpDoc,
+} from './lib/erpDb';
 
 export default function Procurement() {
-  const { firebaseUser, authReady } = useAuth();
+  const { authReady, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
 
   const [alerts, setAlerts] = useState<any[]>([]);
@@ -67,18 +57,15 @@ export default function Procurement() {
   const [supStatus, setSupStatus] = useState('Agréé Ministère');
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !currentUser) return;
 
-    const invRef = collection(db, 'sites', siteId, 'inventory');
-    const unsubsInv = onSnapshot(
-      invRef,
-      (snap) => {
-        const all = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+    const unsubsInv = subscribeCollection(
+      siteId,
+      'inventory',
+      (all) => {
         setProducts(all);
         setAlerts(
-          all.filter(
-            (p: any) => (Number(p.stockLevel) || 0) < (Number(p.minStock) || 10)
-          )
+          all.filter((p: any) => (Number(p.stockLevel) || 0) < (Number(p.minStock) || 10))
         );
       },
       (error) => {
@@ -87,25 +74,21 @@ export default function Procurement() {
       }
     );
 
-    const procRef = collection(db, 'sites', siteId, 'procurement');
-    const qOrders = query(procRef, orderBy('createdAt', 'desc'));
-    const unsubsOrders = onSnapshot(
-      qOrders,
-      (snap) => {
-        setOrders(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
+    const unsubsOrders = subscribeCollection(
+      siteId,
+      'procurement',
+      (items) => setOrders(items),
       (error) => {
         console.error('Procurement orders error:', error);
         showToast(formatReadableError(error), 'error');
-      }
+      },
+      { orderByField: 'createdAt', orderDirection: 'desc' }
     );
 
-    const supRef = collection(db, 'sites', siteId, 'suppliers');
-    const unsubsSup = onSnapshot(
-      supRef,
-      (snap) => {
-        setSuppliers(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
+    const unsubsSup = subscribeCollection(
+      siteId,
+      'suppliers',
+      (items) => setSuppliers(items),
       (error) => {
         console.error('Suppliers error:', error);
       }
@@ -116,15 +99,15 @@ export default function Procurement() {
       unsubsOrders();
       unsubsSup();
     };
-  }, [siteId, authReady, firebaseUser, showToast]);
+  }, [siteId, authReady, currentUser, showToast]);
 
   const logAction = async (action: string) => {
-    if (!auth.currentUser) return;
+    if (!currentUser) return;
     try {
-      await addDoc(collection(db, 'sites', siteId, 'auditlogs'), {
-        userId: auth.currentUser.email || auth.currentUser.uid,
+      await createErpDoc(siteId, 'auditlogs', {
+        userId: currentUser.email || currentUser.displayName || currentUser.uid,
         action,
-        timestamp: serverTimestamp(),
+        timestamp: new Date().toISOString(),
       });
     } catch (e) {
       console.warn('Audit error:', e);
@@ -183,46 +166,37 @@ export default function Procurement() {
     setIsSaving(true);
 
     try {
+      const nowIso = new Date().toISOString();
       if (editingOrder) {
-        const path = `sites/${siteId}/procurement/${editingOrder.id}`;
-        try {
-          await updateDoc(doc(db, 'sites', siteId, 'procurement', editingOrder.id), {
-            productId: prod.id,
-            productCode: prod.code || '',
-            productName: prod.name,
-            supplier: orderSupplier,
-            quantity: qty,
-            unitCostUSD: unitCost,
-            totalUSD,
-            totalCDF: Math.round(totalUSD * exchangeRate),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await updateErpDoc(siteId, 'procurement', editingOrder.id, {
+          productId: prod.id,
+          productCode: prod.code || '',
+          productName: prod.name,
+          supplier: orderSupplier,
+          quantity: qty,
+          unitCostUSD: unitCost,
+          totalUSD,
+          totalCDF: Math.round(totalUSD * exchangeRate),
+          updatedAt: nowIso,
+        });
         await logAction(`Modification Bon de Commande ${editingOrder.poNumber} (${qty}x ${prod.name})`);
         showToast(`Bon de commande ${editingOrder.poNumber} mis à jour.`);
       } else {
         const poNumber = `BC-${Date.now().toString().slice(-6)}`;
-        const path = `sites/${siteId}/procurement`;
-        try {
-          await addDoc(collection(db, 'sites', siteId, 'procurement'), {
-            poNumber,
-            productId: prod.id,
-            productCode: prod.code || '',
-            productName: prod.name,
-            supplier: orderSupplier,
-            quantity: qty,
-            unitCostUSD: unitCost,
-            totalUSD,
-            totalCDF: Math.round(totalUSD * exchangeRate),
-            status: 'COMMANDE',
-            createdAt: serverTimestamp(),
-            orderedBy: auth.currentUser?.email || 'Gestionnaire Achat',
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
-        }
+        await createErpDoc(siteId, 'procurement', {
+          poNumber,
+          productId: prod.id,
+          productCode: prod.code || '',
+          productName: prod.name,
+          supplier: orderSupplier,
+          quantity: qty,
+          unitCostUSD: unitCost,
+          totalUSD,
+          totalCDF: Math.round(totalUSD * exchangeRate),
+          status: 'COMMANDE',
+          createdAt: nowIso,
+          orderedBy: currentUser?.email || currentUser?.displayName || 'Gestionnaire Achat',
+        });
 
         await logAction(
           `Bon de Commande ${poNumber} créé pour ${qty}x ${prod.name} auprès de ${orderSupplier} ($${totalUSD.toFixed(2)})`
@@ -239,13 +213,12 @@ export default function Procurement() {
   };
 
   const handleReceiveOrder = async (order: any) => {
-    const path = `sites/${siteId}/procurement/${order.id}`;
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'sites', siteId, 'procurement', order.id), {
+      const nowIso = new Date().toISOString();
+      await updateErpDoc(siteId, 'procurement', order.id, {
         status: 'RECEPTIONNE',
-        receivedAt: serverTimestamp(),
-        receivedBy: auth.currentUser?.email || 'Magasinier Pharmacie',
+        receivedAt: nowIso,
+        receivedBy: currentUser?.email || currentUser?.displayName || 'Magasinier Pharmacie',
       });
 
       const prod = products.find((p) => p.id === order.productId);
@@ -260,16 +233,14 @@ export default function Procurement() {
             ? Number(((oldStock * oldPump + recvQty * recvCost) / (oldStock + recvQty)).toFixed(2))
             : recvCost;
 
-        batch.update(doc(db, 'sites', siteId, 'inventory', prod.id), {
-          stockLevel: increment(recvQty),
+        await incrementErpDocField(siteId, 'inventory', prod.id, 'stockLevel', recvQty);
+        await updateErpDoc(siteId, 'inventory', prod.id, {
           purchasePriceUSD: newPump,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         });
       }
 
-      // Create traceable lot on reception
-      const newLotRef = doc(collection(db, 'sites', siteId, 'lots'));
-      batch.set(newLotRef, {
+      await createErpDoc(siteId, 'lots', {
         productId: order.productId,
         productCode: order.productCode || '',
         productName: order.productName,
@@ -279,14 +250,8 @@ export default function Procurement() {
         initialQuantity: recvQty,
         storageLocation: 'Réception Entrepôt',
         quarantineStatus: 'DISPONIBLE',
-        createdAt: serverTimestamp(),
+        createdAt: nowIso,
       });
-
-      try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
 
       await logAction(
         `Réception Marchandise : Commande ${order.poNumber} (+${recvQty} unités de ${order.productName}) intégrée au stock & PUMP recalculé`
@@ -308,17 +273,12 @@ export default function Procurement() {
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/procurement/${order.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'procurement', order.id));
+      await deleteErpDoc(siteId, 'procurement', order.id);
       await logAction(`Suppression Bon de Commande ${order.poNumber}`);
       showToast(`Bon de commande ${order.poNumber} supprimé.`, 'info');
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch (wrapped) {
-        showToast(formatReadableError(wrapped), 'error');
-      }
+      showToast(formatReadableError(err), 'error');
     }
   };
 
@@ -353,35 +313,25 @@ export default function Procurement() {
     setIsSaving(true);
     try {
       if (editingSupplier && !String(editingSupplier.id).startsWith('def-')) {
-        const path = `sites/${siteId}/suppliers/${editingSupplier.id}`;
-        try {
-          await updateDoc(doc(db, 'sites', siteId, 'suppliers', editingSupplier.id), {
-            name: supName.trim(),
-            country: supCountry.trim(),
-            phone: supPhone.trim(),
-            delay: supDelay.trim(),
-            rating: supRating.trim(),
-            status: supStatus.trim(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await updateErpDoc(siteId, 'suppliers', editingSupplier.id, {
+          name: supName.trim(),
+          country: supCountry.trim(),
+          phone: supPhone.trim(),
+          delay: supDelay.trim(),
+          rating: supRating.trim(),
+          status: supStatus.trim(),
+        });
         showToast(`Fournisseur "${supName.trim()}" mis à jour.`);
       } else {
-        const path = `sites/${siteId}/suppliers`;
-        try {
-          await addDoc(collection(db, 'sites', siteId, 'suppliers'), {
-            name: supName.trim(),
-            country: supCountry.trim(),
-            phone: supPhone.trim(),
-            delay: supDelay.trim(),
-            rating: supRating.trim(),
-            status: supStatus.trim(),
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
-        }
+        await createErpDoc(siteId, 'suppliers', {
+          name: supName.trim(),
+          country: supCountry.trim(),
+          phone: supPhone.trim(),
+          delay: supDelay.trim(),
+          rating: supRating.trim(),
+          status: supStatus.trim(),
+          createdAt: new Date().toISOString(),
+        });
         await logAction(`Ajout Fournisseur Grossiste: ${supName.trim()}`);
         showToast(`Fournisseur "${supName.trim()}" enregistré.`);
       }
@@ -406,26 +356,21 @@ export default function Procurement() {
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/suppliers/${sup.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'suppliers', sup.id));
+      await deleteErpDoc(siteId, 'suppliers', sup.id);
       await logAction(`Suppression Fournisseur: ${sup.name}`);
       showToast(`Fournisseur "${sup.name}" supprimé.`, 'info');
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch (wrapped) {
-        showToast(formatReadableError(wrapped), 'error');
-      }
+      showToast(formatReadableError(err), 'error');
     }
   };
 
   return (
-    <div className="p-6 bg-[#070b14] text-slate-100 min-h-screen font-sans space-y-6 select-none">
+    <div className="p-3.5 sm:p-5 lg:p-6 bg-[#070b14] text-slate-100 min-h-full font-sans space-y-5 lg:space-y-6 select-none">
       {/* Page Header */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 pb-4 border-b border-slate-800">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
             ACHATS, APPROVISIONNEMENT & GESTION DES FOURNISSEURS [PUMP]
           </h1>
           <p className="text-xs text-slate-400">
@@ -433,27 +378,30 @@ export default function Procurement() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex bg-[#0c1220] border border-slate-800 p-1 rounded-xl text-xs font-semibold">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+          <div className="flex bg-[#0c1220] border border-slate-800 p-1 rounded-xl text-xs font-semibold overflow-x-auto max-w-full scrollbar-none">
             <button
+              type="button"
               onClick={() => setActiveTab('orders')}
-              className={`px-3.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+              className={`px-3.5 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === 'orders' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <Truck size={14} /> Commandes Achats ({orders.length})
+              <Truck size={14} /> Commandes ({orders.length})
             </button>
             <button
+              type="button"
               onClick={() => setActiveTab('alerts')}
-              className={`px-3.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+              className={`px-3.5 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === 'alerts' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <AlertTriangle size={14} /> Alertes Ruptures ({alerts.length})
+              <AlertTriangle size={14} /> Alertes ({alerts.length})
             </button>
             <button
+              type="button"
               onClick={() => setActiveTab('suppliers')}
-              className={`px-3.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+              className={`px-3.5 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === 'suppliers' ? 'bg-purple-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -463,13 +411,15 @@ export default function Procurement() {
 
           {activeTab === 'suppliers' ? (
             <button
+              type="button"
               onClick={openNewSupplier}
-              className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+              className="min-h-[40px] justify-center px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm shrink-0"
             >
               <Plus size={15} /> Nouveau Fournisseur
             </button>
           ) : (
             <button
+              type="button"
               onClick={() => {
                 setEditingOrder(null);
                 if (products.length > 0) {
@@ -478,7 +428,7 @@ export default function Procurement() {
                   showToast('Ajoutez d\'abord un médicament dans le catalogue [F3].', 'info');
                 }
               }}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+              className="min-h-[40px] justify-center px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm shrink-0"
             >
               <Plus size={15} /> Nouveau Bon de Commande
             </button>
@@ -487,7 +437,7 @@ export default function Procurement() {
       </div>
 
       {/* KPI Overview Summary Row */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 tabular-nums">
         <div className="bg-[#0c1222] border border-slate-800/90 rounded-xl p-4 flex items-center justify-between">
           <div>
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
@@ -498,7 +448,7 @@ export default function Procurement() {
             </div>
             <div className="text-[11px] text-slate-400 mt-1">En attente d'entrée en stock</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-blue-600/10 border border-blue-500/20 flex items-center justify-center text-blue-400">
+          <div className="w-11 h-11 rounded-xl bg-blue-600/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
             <Clock size={22} />
           </div>
         </div>
@@ -511,7 +461,7 @@ export default function Procurement() {
             <div className="text-2xl font-mono font-extrabold text-amber-400">{alerts.length}</div>
             <div className="text-[11px] text-amber-400 mt-1">Besoin de réapprovisionnement immédiat</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-amber-600/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+          <div className="w-11 h-11 rounded-xl bg-amber-600/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
             <AlertTriangle size={22} />
           </div>
         </div>
@@ -531,7 +481,7 @@ export default function Procurement() {
               FC
             </div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-emerald-600/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400">
+          <div className="w-11 h-11 rounded-xl bg-emerald-600/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
             <DollarSign size={22} />
           </div>
         </div>
@@ -539,11 +489,94 @@ export default function Procurement() {
 
       {/* VIEW 1: ORDERS LIST */}
       {activeTab === 'orders' && (
-        <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#11192b] border-b border-slate-800/90 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+        <>
+          <div className="md:hidden space-y-2.5">
+            {orders.length === 0 ? (
+              <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+                <p className="text-sm font-semibold text-slate-400">Aucun bon de commande enregistré</p>
+                <p className="text-xs mt-1">Créez un bon de commande ou commandez depuis l'onglet Alertes.</p>
+              </div>
+            ) : (
+              orders.map((ord) => {
+                const isReceived = ord.status === 'RECEPTIONNE';
+                return (
+                  <div key={ord.id} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono text-xs font-bold text-blue-400">
+                          {ord.poNumber || `BC-${ord.id.slice(-6)}`}
+                        </span>
+                        <h3 className="font-semibold text-sm text-white truncate">{ord.productName}</h3>
+                        <p className="text-[11px] text-slate-400 truncate">
+                          {ord.supplier} · {toDateValue(ord.createdAt)?.toLocaleDateString() || "Aujourd'hui"}
+                        </p>
+                      </div>
+                      {isReceived ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shrink-0">
+                          <CheckCircle size={11} /> RÉCEPTIONNÉ
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30 shrink-0">
+                          <Clock size={11} /> TRANSIT
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 py-2 border-y border-slate-800/70 text-xs tabular-nums">
+                      <div>
+                        <span className="text-[10px] text-slate-500 uppercase block">Qté</span>
+                        <span className="font-mono font-bold text-white">{ord.quantity} u</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-500 uppercase block">P.U Achat</span>
+                        <span className="font-mono text-slate-300">$ {(Number(ord.unitCostUSD) || 0).toFixed(2)}</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[10px] text-slate-500 uppercase block">Total</span>
+                        <span className="font-mono font-bold text-emerald-400">$ {(Number(ord.totalUSD) || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {!isReceived && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleReceiveOrder(ord)}
+                            className="flex-1 min-h-[38px] px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Package size={14} /> Réceptionner
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditOrder(ord)}
+                            className="min-h-[38px] min-w-[38px] px-2.5 bg-slate-800 hover:bg-amber-600/30 text-amber-400 border border-slate-700 rounded-lg flex items-center justify-center cursor-pointer"
+                            aria-label="Modifier commande"
+                          >
+                            <Edit3 size={14} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteOrder(ord)}
+                        className="min-h-[38px] min-w-[38px] px-2.5 bg-slate-800 hover:bg-rose-600/30 text-rose-400 border border-slate-700 rounded-lg flex items-center justify-center cursor-pointer"
+                        aria-label="Supprimer commande"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#11192b] border-b border-slate-800/90 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                   <th className="py-3 px-4">N° COMMANDE</th>
                   <th className="py-3 px-4">DATE D'ÉMISSION</th>
                   <th className="py-3 px-4">FOURNISSEUR GROSSISTE</th>
@@ -572,7 +605,7 @@ export default function Procurement() {
                           {ord.poNumber || `BC-${ord.id.slice(-6)}`}
                         </td>
                         <td className="py-3 px-4 text-slate-400 font-mono">
-                          {ord.createdAt?.toDate ? ord.createdAt.toDate().toLocaleDateString() : "Aujourd'hui"}
+                          {toDateValue(ord.createdAt)?.toLocaleDateString() || "Aujourd'hui"}
                         </td>
                         <td className="py-3 px-4 font-semibold text-white">{ord.supplier}</td>
                         <td className="py-3 px-4 text-slate-200">
@@ -640,11 +673,60 @@ export default function Procurement() {
             </table>
           </div>
         </div>
+        </>
       )}
 
       {/* VIEW 2: ALERTS LIST */}
       {activeTab === 'alerts' && (
-        <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+        <>
+          <div className="md:hidden space-y-2.5">
+            {alerts.length === 0 ? (
+              <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+                <CheckCircle size={32} className="text-emerald-500 mx-auto mb-2" />
+                <p className="text-sm font-semibold text-slate-300">Tous les stocks sont à niveau nominal</p>
+              </div>
+            ) : (
+              alerts.map((al) => {
+                const isRupture = (Number(al.stockLevel) || 0) === 0;
+                return (
+                  <div key={al.id} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono text-xs font-bold text-blue-400">{al.code || 'MED-00'}</span>
+                        <h3 className="font-semibold text-sm text-white truncate">{al.name}</h3>
+                        <p className="text-[11px] text-slate-400 truncate">
+                          {al.category} · {al.formDosage || 'Comprimé'}
+                        </p>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono font-bold text-[10px] shrink-0 tabular-nums ${
+                          isRupture
+                            ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                            : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                        }`}
+                      >
+                        {al.stockLevel} / {al.minStock || 10} u
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
+                      <div className="text-xs font-mono text-slate-400 tabular-nums">
+                        PUMP: <strong className="text-slate-200">$ {(al.purchasePriceUSD || (al.price ? al.price * 0.6 : 2.5)).toFixed(2)}</strong>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openOrderForProduct(al)}
+                        className="min-h-[38px] px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Truck size={14} /> Commander
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -710,47 +792,50 @@ export default function Procurement() {
               </tbody>
             </table>
           </div>
-        </div>
+          </div>
+        </>
       )}
 
       {/* VIEW 3: SUPPLIERS CATALOG (FULL CRUD) */}
       {activeTab === 'suppliers' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
           {activeSuppliers.map((sup) => (
             <div
               key={sup.id}
-              className="bg-[#0c1222] border border-slate-800/90 rounded-xl p-5 space-y-3 hover:border-slate-700 transition-colors"
+              className="bg-[#0c1222] border border-slate-800/90 rounded-xl p-4 sm:p-5 space-y-3 hover:border-slate-700 transition-colors min-w-0"
             >
-              <div className="flex items-center justify-between">
-                <div className="w-10 h-10 rounded-xl bg-purple-600/10 border border-purple-500/20 flex items-center justify-center text-purple-400">
+              <div className="flex items-center justify-between gap-2">
+                <div className="w-10 h-10 rounded-xl bg-purple-600/10 border border-purple-500/20 flex items-center justify-center text-purple-400 shrink-0">
                   <Building2 size={20} />
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 truncate max-w-[120px]">
                     {sup.status}
                   </span>
                   <button
+                    type="button"
                     onClick={() => openEditSupplier(sup)}
-                    className="p-1.5 bg-slate-800 hover:bg-amber-600/30 text-amber-400 rounded-lg cursor-pointer"
+                    className="w-8 h-8 flex items-center justify-center bg-slate-800 hover:bg-amber-600/30 text-amber-400 rounded-lg cursor-pointer"
                     title="Modifier"
                   >
-                    <Edit3 size={13} />
+                    <Edit3 size={14} />
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleDeleteSupplier(sup)}
-                    className="p-1.5 bg-slate-800 hover:bg-rose-600/30 text-rose-400 rounded-lg cursor-pointer"
+                    className="w-8 h-8 flex items-center justify-center bg-slate-800 hover:bg-rose-600/30 text-rose-400 rounded-lg cursor-pointer"
                     title="Supprimer"
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={14} />
                   </button>
                 </div>
               </div>
-              <div>
-                <h3 className="font-bold text-white text-sm">{sup.name}</h3>
-                <p className="text-xs text-slate-400">{sup.country} {sup.phone ? `· ${sup.phone}` : ''}</p>
+              <div className="min-w-0">
+                <h3 className="font-bold text-white text-sm truncate">{sup.name}</h3>
+                <p className="text-xs text-slate-400 truncate">{sup.country} {sup.phone ? `· ${sup.phone}` : ''}</p>
               </div>
-              <div className="pt-2 border-t border-slate-800/80 flex justify-between text-xs text-slate-400 font-mono">
-                <span>Délai moyen : <strong className="text-slate-200">{sup.delay}</strong></span>
+              <div className="pt-2 border-t border-slate-800/80 flex justify-between text-xs text-slate-400 font-mono tabular-nums">
+                <span>Délai : <strong className="text-slate-200">{sup.delay}</strong></span>
                 <span>Fiabilité : <strong className="text-emerald-400">{sup.rating}</strong></span>
               </div>
             </div>
@@ -807,7 +892,7 @@ export default function Procurement() {
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Quantité (Unités)</label>
               <input
@@ -815,7 +900,7 @@ export default function Procurement() {
                 min="1"
                 value={orderQty}
                 onChange={(e) => setOrderQty(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -826,12 +911,12 @@ export default function Procurement() {
                 min="0"
                 value={orderUnitCostUSD}
                 onChange={(e) => setOrderUnitCostUSD(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
 
-          <div className="p-3 bg-slate-950/70 border border-slate-800 rounded-lg text-xs flex justify-between items-center font-mono">
+          <div className="p-3 bg-slate-950/70 border border-slate-800 rounded-lg text-xs flex justify-between items-center font-mono tabular-nums">
             <span className="text-slate-400">Montant Total Commande :</span>
             <div className="text-right">
               <span className="text-emerald-400 font-bold block text-sm">
@@ -847,9 +932,10 @@ export default function Procurement() {
           </div>
 
           <button
+            type="button"
             onClick={handleSaveOrder}
             disabled={isSaving}
-            className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+            className="w-full min-h-[44px] py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
           >
             <FileCheck size={16} />
             {isSaving
@@ -875,17 +961,17 @@ export default function Procurement() {
               value={supName}
               onChange={(e) => setSupName(e.target.value)}
               placeholder="Ex: Pharma-Distribution RDC"
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+              className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Pays / Ville</label>
               <input
                 type="text"
                 value={supCountry}
                 onChange={(e) => setSupCountry(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -894,18 +980,18 @@ export default function Procurement() {
                 type="text"
                 value={supPhone}
                 onChange={(e) => setSupPhone(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Délai Moyen</label>
               <input
                 type="text"
                 value={supDelay}
                 onChange={(e) => setSupDelay(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -914,7 +1000,7 @@ export default function Procurement() {
                 type="text"
                 value={supRating}
                 onChange={(e) => setSupRating(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -923,14 +1009,15 @@ export default function Procurement() {
                 type="text"
                 value={supStatus}
                 onChange={(e) => setSupStatus(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
           <button
+            type="button"
             onClick={handleSaveSupplier}
             disabled={isSaving}
-            className="w-full py-2.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer"
+            className="w-full min-h-[44px] py-2.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer"
           >
             {isSaving ? 'Enregistrement...' : 'Enregistrer le Fournisseur'}
           </button>

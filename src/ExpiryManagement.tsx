@@ -1,16 +1,4 @@
 import { useEffect, useState } from 'react';
-import { db } from './firebase';
-import {
-  collection,
-  onSnapshot,
-  query,
-  orderBy,
-  addDoc,
-  doc,
-  updateDoc,
-  deleteDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
 import {
   Clock,
   AlertTriangle,
@@ -24,7 +12,13 @@ import {
 import Modal from './Modal';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
-import { OperationType, handleFirestoreError, formatReadableError } from './firestoreUtils';
+import { formatReadableError } from './firestoreUtils';
+import {
+  createErpDoc,
+  deleteErpDoc,
+  subscribeCollection,
+  updateErpDoc,
+} from './lib/erpDb';
 
 interface LotRecord {
   id: string;
@@ -40,7 +34,7 @@ interface LotRecord {
 }
 
 export default function ExpiryManagement() {
-  const { authReady, firebaseUser, currentUser } = useAuth();
+  const { authReady, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
   const siteId = currentUser?.siteId || 'site1';
 
@@ -61,53 +55,35 @@ export default function ExpiryManagement() {
   const [newStatus, setNewStatus] = useState<'DISPONIBLE' | 'QUARANTAINE' | 'DETRUIT'>('DISPONIBLE');
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !currentUser) return;
 
-    const lotsRef = collection(db, 'sites', siteId, 'lots');
-    const qLots = query(lotsRef, orderBy('expiryDate', 'asc'));
-    const unsubsLots = onSnapshot(
-      qLots,
-      (snap) => {
-        setLots(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })));
-      },
-      (err) => {
-        showToast(formatReadableError(err), 'error');
-        try {
-          handleFirestoreError(err, OperationType.LIST, `sites/${siteId}/lots`);
-        } catch {
-          // logged
-        }
-      }
+    const unsubsLots = subscribeCollection(
+      siteId,
+      'lots',
+      (items) => setLots(items as LotRecord[]),
+      (err) => showToast(formatReadableError(err), 'error'),
+      { orderByField: 'expiryDate', orderDirection: 'asc' }
     );
 
-    const invRef = collection(db, 'sites', siteId, 'inventory');
-    const unsubsInv = onSnapshot(
-      invRef,
-      (snap) => {
-        setProducts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })));
-      },
-      (err) => {
-        showToast(formatReadableError(err), 'error');
-        try {
-          handleFirestoreError(err, OperationType.LIST, `sites/${siteId}/inventory`);
-        } catch {
-          // logged
-        }
-      }
+    const unsubsInv = subscribeCollection(
+      siteId,
+      'inventory',
+      (items) => setProducts(items),
+      (err) => showToast(formatReadableError(err), 'error')
     );
 
     return () => {
       unsubsLots();
       unsubsInv();
     };
-  }, [authReady, firebaseUser, siteId, showToast]);
+  }, [authReady, currentUser, siteId, showToast]);
 
   const logAction = async (action: string) => {
     try {
-      await addDoc(collection(db, 'sites', siteId, 'auditlogs'), {
-        userId: currentUser?.email || firebaseUser?.email || 'Pharmacien',
+      await createErpDoc(siteId, 'auditlogs', {
+        userId: currentUser?.email || currentUser?.displayName || 'Pharmacien',
         action,
-        timestamp: serverTimestamp(),
+        timestamp: new Date().toISOString(),
       });
     } catch (e) {
       console.warn('Audit log error:', e);
@@ -131,21 +107,15 @@ export default function ExpiryManagement() {
 
   const handleQuarantine = async (lot: LotRecord) => {
     const newStatusVal = lot.quarantineStatus === 'QUARANTAINE' ? 'DISPONIBLE' : 'QUARANTAINE';
-    const path = `sites/${siteId}/lots/${lot.id}`;
     try {
-      await updateDoc(doc(db, 'sites', siteId, 'lots', lot.id), {
+      await updateErpDoc(siteId, 'lots', lot.id, {
         quarantineStatus: newStatusVal,
-        updatedAt: serverTimestamp(),
+        updatedAt: new Date().toISOString(),
       });
       await logAction(`Gestion Lots: Lot ${lot.lotNumber || lot.id} (${lot.productName}) passé en statut ${newStatusVal}`);
       showToast(`Lot ${lot.lotNumber || lot.id} → ${newStatusVal}`, 'info');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      } catch {
-        // logged
-      }
     }
   };
 
@@ -186,9 +156,9 @@ export default function ExpiryManagement() {
     setIsSubmitting(true);
 
     try {
+      const nowIso = new Date().toISOString();
       if (editingLot) {
-        const path = `sites/${siteId}/lots/${editingLot.id}`;
-        await updateDoc(doc(db, 'sites', siteId, 'lots', editingLot.id), {
+        await updateErpDoc(siteId, 'lots', editingLot.id, {
           productId: prod ? prod.id : editingLot.productId,
           productName: prod ? prod.name : editingLot.productName,
           lotNumber: newLotNumber.trim().toUpperCase(),
@@ -196,14 +166,14 @@ export default function ExpiryManagement() {
           quantity: qty,
           storageLocation: newLocation.trim() || 'Magasin Central',
           quarantineStatus: newStatus,
-          updatedAt: serverTimestamp(),
+          updatedAt: nowIso,
         });
         await logAction(
           `Modification Lot: ${newLotNumber.toUpperCase()} (${prod?.name || editingLot.productName}) - ${qty} u, Exp: ${newExpiryDate}, ${newStatus}`
         );
         showToast('Lot mis à jour.', 'success');
       } else {
-        await addDoc(collection(db, 'sites', siteId, 'lots'), {
+        await createErpDoc(siteId, 'lots', {
           productId: prod.id,
           productName: prod.name,
           lotNumber: newLotNumber.trim().toUpperCase(),
@@ -212,7 +182,7 @@ export default function ExpiryManagement() {
           initialQuantity: qty,
           storageLocation: newLocation.trim() || 'Magasin Central',
           quarantineStatus: newStatus,
-          createdAt: serverTimestamp(),
+          createdAt: nowIso,
         });
         await logAction(`Création Lot: ${newLotNumber.toUpperCase()} pour ${prod.name} (${qty} unités, Exp: ${newExpiryDate})`);
         showToast(`Lot ${newLotNumber.toUpperCase()} enregistré.`, 'success');
@@ -224,15 +194,6 @@ export default function ExpiryManagement() {
       setNewExpiryDate('');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(
-          err,
-          editingLot ? OperationType.UPDATE : OperationType.CREATE,
-          editingLot ? `sites/${siteId}/lots/${editingLot.id}` : `sites/${siteId}/lots`
-        );
-      } catch {
-        // logged
-      }
     } finally {
       setIsSubmitting(false);
     }
@@ -247,18 +208,12 @@ export default function ExpiryManagement() {
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/lots/${lot.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'lots', lot.id));
+      await deleteErpDoc(siteId, 'lots', lot.id);
       await logAction(`Suppression Lot: ${lot.lotNumber || lot.id} (${lot.productName})`);
       showToast('Lot supprimé du registre.', 'info');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch {
-        // logged
-      }
     }
   };
 
@@ -290,11 +245,11 @@ export default function ExpiryManagement() {
   }).length;
 
   return (
-    <div className="p-6 bg-[#070b14] text-slate-100 min-h-screen font-sans space-y-6 select-none">
+    <div className="p-3.5 sm:p-5 lg:p-6 bg-[#070b14] text-slate-100 min-h-full font-sans space-y-5 lg:space-y-6 select-none">
       {/* Top Header */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3.5 pb-4 border-b border-slate-800">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
             CONTRÔLE DE PÉREMPTION & TRAÇABILITÉ DES LOTS (GMP/BPF)
           </h1>
           <p className="text-xs text-slate-400">
@@ -302,10 +257,11 @@ export default function ExpiryManagement() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 w-full md:w-auto">
           <button
+            type="button"
             onClick={openNewLotModal}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+            className="w-full md:w-auto justify-center min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
           >
             <Plus size={15} /> Enregistrer un Nouveau Lot
           </button>
@@ -313,7 +269,7 @@ export default function ExpiryManagement() {
       </div>
 
       {/* KPI Severity Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4 tabular-nums">
         <div className="bg-[#0c1222] border border-slate-800/90 rounded-xl p-4 flex items-center justify-between">
           <div>
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
@@ -322,7 +278,7 @@ export default function ExpiryManagement() {
             <div className="text-2xl font-mono font-extrabold text-rose-500">{expiredCount}</div>
             <div className="text-[11px] text-rose-400 mt-1">À détruire ou retourner</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-rose-600/10 border border-rose-500/20 flex items-center justify-center text-rose-400">
+          <div className="w-11 h-11 rounded-xl bg-rose-600/10 border border-rose-500/20 flex items-center justify-center text-rose-400 shrink-0">
             <ShieldAlert size={22} />
           </div>
         </div>
@@ -335,7 +291,7 @@ export default function ExpiryManagement() {
             <div className="text-2xl font-mono font-extrabold text-rose-400">{under30Count}</div>
             <div className="text-[11px] text-slate-400 mt-1">Dispensation prioritaire (FEFO)</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400">
+          <div className="w-11 h-11 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 shrink-0">
             <Clock size={22} />
           </div>
         </div>
@@ -348,7 +304,7 @@ export default function ExpiryManagement() {
             <div className="text-2xl font-mono font-extrabold text-amber-400">{under90Count}</div>
             <div className="text-[11px] text-amber-400 mt-1">Alerte gestionnaire achat</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-amber-600/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+          <div className="w-11 h-11 rounded-xl bg-amber-600/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
             <AlertTriangle size={22} />
           </div>
         </div>
@@ -361,7 +317,7 @@ export default function ExpiryManagement() {
             <div className="text-2xl font-mono font-extrabold text-emerald-400">{lots.length}</div>
             <div className="text-[11px] text-slate-400 mt-1">Conformité FEFO active</div>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-emerald-600/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400">
+          <div className="w-11 h-11 rounded-xl bg-emerald-600/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
             <CheckCircle size={22} />
           </div>
         </div>
@@ -369,47 +325,134 @@ export default function ExpiryManagement() {
 
       {/* Filter and Search Bar */}
       <div className="flex flex-col md:flex-row gap-3">
-        <div className="flex-1 flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-4 py-2.5 focus-within:border-blue-500">
+        <div className="flex-1 flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-4 min-h-[44px] focus-within:border-blue-500">
           <Search size={18} className="text-slate-400 mr-2.5 shrink-0" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Rechercher par numéro de lot (LT-...), produit ou emplacement..."
-            className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none font-mono"
+            placeholder="Rechercher par numéro de lot (LT-...), produit..."
+            className="w-full py-2.5 bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none font-mono min-w-0"
           />
         </div>
 
-        <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl p-1 text-xs font-semibold">
+        <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl p-1 text-xs font-semibold overflow-x-auto max-w-full scrollbar-none">
           <button
+            type="button"
             onClick={() => setFilterLevel('ALL')}
-            className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${filterLevel === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
+            className={`px-3 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${filterLevel === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
           >
             Tous les lots ({lots.length})
           </button>
           <button
+            type="button"
             onClick={() => setFilterLevel('EXP_30')}
-            className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${filterLevel === 'EXP_30' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-rose-400'}`}
+            className={`px-3 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${filterLevel === 'EXP_30' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-rose-400'}`}
           >
             &le; 30 Jours
           </button>
           <button
+            type="button"
             onClick={() => setFilterLevel('EXP_90')}
-            className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${filterLevel === 'EXP_90' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-amber-400'}`}
+            className={`px-3 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${filterLevel === 'EXP_90' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-amber-400'}`}
           >
             &le; 90 Jours
           </button>
           <button
+            type="button"
             onClick={() => setFilterLevel('EXPIRED')}
-            className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${filterLevel === 'EXPIRED' ? 'bg-red-800 text-white' : 'text-slate-400 hover:text-red-400'}`}
+            className={`px-3 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${filterLevel === 'EXPIRED' ? 'bg-red-800 text-white' : 'text-slate-400 hover:text-red-400'}`}
           >
             Périmés ({expiredCount})
           </button>
         </div>
       </div>
 
-      {/* Main Table */}
-      <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+      {/* Mobile Lots Cards (< md) */}
+      <div className="md:hidden space-y-2.5">
+        {filteredLots.length === 0 ? (
+          <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+            <CheckCircle size={32} className="text-emerald-500 mx-auto mb-2" />
+            <p className="text-sm font-semibold text-slate-300">Aucun lot ne correspond au filtre sélectionné</p>
+          </div>
+        ) : (
+          filteredLots.map((lot) => {
+            const days = getDaysUntilExpiry(lot.expiryDate);
+            const sev = getExpirySeverity(days);
+            const isQuarantine = lot.quarantineStatus === 'QUARANTAINE';
+            const isDestroyed = lot.quarantineStatus === 'DETRUIT';
+
+            return (
+              <div key={lot.id} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-mono text-xs font-bold text-blue-400">{lot.lotNumber || lot.id}</span>
+                    <h3 className="font-semibold text-sm text-white truncate">{lot.productName || lot.productId}</h3>
+                    <p className="text-[11px] text-slate-400 truncate">{lot.storageLocation || 'Magasin Central'}</p>
+                  </div>
+                  <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 ${sev.color}`}>
+                    {sev.badge}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 py-2 border-y border-slate-800/70 text-xs tabular-nums">
+                  <div>
+                    <span className="text-[10px] text-slate-500 uppercase block">Qté</span>
+                    <span className="font-mono font-bold text-white">{lot.quantity} u</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-500 uppercase block">Expiration</span>
+                    <span className="font-mono text-slate-200">{lot.expiryDate}</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-slate-500 uppercase block">État</span>
+                    {isDestroyed ? (
+                      <span className="text-[10px] font-bold text-rose-400">DÉTRUIT</span>
+                    ) : isQuarantine ? (
+                      <span className="text-[10px] font-bold text-purple-400">QUARANTAINE</span>
+                    ) : (
+                      <span className="text-[10px] font-bold text-emerald-400">DISPONIBLE</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleQuarantine(lot)}
+                    className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer border ${
+                      isQuarantine
+                        ? 'bg-emerald-600/20 border-emerald-500/30 text-emerald-400 hover:bg-emerald-600 hover:text-white'
+                        : 'bg-purple-600/20 border-purple-500/30 text-purple-300 hover:bg-purple-600 hover:text-white'
+                    }`}
+                  >
+                    {isQuarantine ? 'Libérer' : 'Quarantaine'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEditLotModal(lot)}
+                    className="min-h-[38px] min-w-[38px] px-2.5 bg-amber-600/20 text-amber-400 border border-amber-500/30 rounded-lg hover:bg-amber-600 hover:text-white flex items-center justify-center cursor-pointer"
+                    aria-label="Modifier lot"
+                  >
+                    <Edit3 size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteLot(lot)}
+                    className="min-h-[38px] min-w-[38px] px-2.5 bg-rose-600/20 text-rose-400 border border-rose-500/30 rounded-lg hover:bg-rose-600 hover:text-white flex items-center justify-center cursor-pointer"
+                    aria-label="Supprimer lot"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Main Table (md+) */}
+      <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
@@ -520,7 +563,7 @@ export default function ExpiryManagement() {
             <select
               value={selectedProductId}
               onChange={(e) => setSelectedProductId(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
+              className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
             >
               {products.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -530,7 +573,7 @@ export default function ExpiryManagement() {
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Numéro de Lot Fabricant</label>
               <input
@@ -538,7 +581,7 @@ export default function ExpiryManagement() {
                 placeholder="Ex: LT-2026A"
                 value={newLotNumber}
                 onChange={(e) => setNewLotNumber(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none uppercase"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none uppercase"
                 autoFocus
               />
             </div>
@@ -548,12 +591,12 @@ export default function ExpiryManagement() {
                 type="date"
                 value={newExpiryDate}
                 onChange={(e) => setNewExpiryDate(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Quantité (Unités)</label>
               <input
@@ -561,7 +604,7 @@ export default function ExpiryManagement() {
                 min="0"
                 value={newQuantity}
                 onChange={(e) => setNewQuantity(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -570,7 +613,7 @@ export default function ExpiryManagement() {
                 type="text"
                 value={newLocation}
                 onChange={(e) => setNewLocation(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -578,7 +621,7 @@ export default function ExpiryManagement() {
               <select
                 value={newStatus}
                 onChange={(e) => setNewStatus(e.target.value as any)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
               >
                 <option value="DISPONIBLE">DISPONIBLE</option>
                 <option value="QUARANTAINE">QUARANTAINE</option>
@@ -588,9 +631,10 @@ export default function ExpiryManagement() {
           </div>
 
           <button
+            type="button"
             onClick={handleSaveLot}
             disabled={isSubmitting}
-            className="w-full mt-2 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+            className="w-full min-h-[44px] mt-2 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
           >
             <CheckCircle size={16} />
             {isSubmitting

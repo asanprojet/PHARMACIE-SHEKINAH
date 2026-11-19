@@ -1,24 +1,34 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   User as FirebaseUser,
   signInWithPopup,
   GoogleAuthProvider,
-  signInAnonymously,
   signOut as fbSignOut,
 } from 'firebase/auth';
 import { auth, db } from './firebase';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { registerErpAuthBridge } from './lib/erpDb';
 
 export interface AppUserProfile {
   uid: string;
   email: string;
   displayName: string;
-  role: 'super_admin' | 'owner' | 'pharmacist' | 'senior_pharmacist' | 'cashier' | 'stock_manager' | 'accountant' | 'auditor';
+  username?: string;
+  role:
+    | 'super_admin'
+    | 'owner'
+    | 'pharmacist'
+    | 'senior_pharmacist'
+    | 'cashier'
+    | 'stock_manager'
+    | 'accountant'
+    | 'auditor';
   roleTitle: string;
   siteId: string;
   siteName: string;
   photoURL?: string;
+  authMode: 'local' | 'google';
 }
 
 interface AuthContextType {
@@ -27,14 +37,26 @@ interface AuthContextType {
   authReady: boolean;
   loading: boolean;
   loginWithGoogle: (roleKey?: string) => Promise<void>;
-  loginAsRole: (roleKey: string, customName?: string) => Promise<void>;
+  loginAsRole: (
+    roleKey: string,
+    customName?: string,
+    username?: string,
+    password?: string
+  ) => Promise<void>;
   switchRole: (roleKey: string) => void;
   logout: () => Promise<void>;
 }
 
 const LOCAL_ROLE_KEY = 'pharmaflow_active_role_v2';
+const LOCAL_SESSION_KEY = 'shekinah_local_session_v1';
 
-export const defaultProfiles: Record<string, AppUserProfile> = {
+const DEFAULT_LOCAL_PASSWORDS: Record<string, string> = {
+  admin: 'Admin@2026',
+  'dr.mwamba': 'Pharm@2026',
+  caisse1: 'Caisse@2026',
+};
+
+export const defaultProfiles: Record<string, Omit<AppUserProfile, 'authMode'>> = {
   super_admin: {
     uid: 'USR-ADMIN-01',
     email: 'admin@shekinah-pharma.cd',
@@ -98,8 +120,30 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [currentUser, setCurrentUser] = useState<AppUserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [loading, setLoading] = useState(false);
+  const localTokenRef = useRef<string | null>(null);
 
-  const buildProfile = (fbUser: FirebaseUser, roleKey: string, customName?: string): AppUserProfile => {
+  // Register unified token bridge for PostgreSQL / Firestore router
+  useEffect(() => {
+    registerErpAuthBridge(
+      async () => {
+        if (auth.currentUser) {
+          try {
+            return await auth.currentUser.getIdToken();
+          } catch {
+            // fall through to local token if any
+          }
+        }
+        return localTokenRef.current;
+      },
+      () => Boolean(auth.currentUser)
+    );
+  }, []);
+
+  const buildGoogleProfile = (
+    fbUser: FirebaseUser,
+    roleKey: string,
+    customName?: string
+  ): AppUserProfile => {
     const base = defaultProfiles[roleKey] || defaultProfiles.super_admin;
     return {
       ...base,
@@ -107,10 +151,12 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       email: fbUser.email || base.email,
       displayName: customName || fbUser.displayName || base.displayName,
       photoURL: fbUser.photoURL || undefined,
+      authMode: 'google',
     };
   };
 
   const syncUserDoc = async (profile: AppUserProfile) => {
+    if (!auth.currentUser) return;
     try {
       await setDoc(
         doc(db, 'users', profile.uid),
@@ -129,19 +175,76 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     }
   };
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      if (user) {
-        const savedRole = localStorage.getItem(LOCAL_ROLE_KEY) || 'super_admin';
-        const profile = buildProfile(user, savedRole);
-        setCurrentUser(profile);
-      } else {
-        setCurrentUser(null);
+  const refreshBackendLocalToken = async (profile: AppUserProfile) => {
+    try {
+      const res = await fetch('/api/auth/local-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: profile.username || profile.displayName || 'admin',
+          password: '__SESSION_REFRESH__',
+          role: profile.role,
+          displayName: profile.displayName,
+          siteId: profile.siteId,
+          siteName: profile.siteName,
+          email: profile.email,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.token) {
+          localTokenRef.current = data.token;
+        }
       }
-      setAuthReady(true);
+    } catch {
+      // Offline / SQLite mode can still work seamlessly with IndexedDB
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!mounted) return;
+      setFirebaseUser(user);
+
+      if (user) {
+        localTokenRef.current = null;
+        localStorage.removeItem(LOCAL_SESSION_KEY);
+        const savedRole = localStorage.getItem(LOCAL_ROLE_KEY) || 'super_admin';
+        const profile = buildGoogleProfile(user, savedRole);
+        setCurrentUser(profile);
+        setAuthReady(true);
+        return;
+      }
+
+      // No Firebase user: check for restored local workstation session
+      try {
+        const rawLocal = localStorage.getItem(LOCAL_SESSION_KEY);
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal) as AppUserProfile;
+          if (parsed?.uid) {
+            await refreshBackendLocalToken(parsed);
+            if (!mounted) return;
+            setCurrentUser({ ...parsed, authMode: 'local' });
+            setAuthReady(true);
+            return;
+          }
+        }
+      } catch {
+        localStorage.removeItem(LOCAL_SESSION_KEY);
+      }
+
+      if (mounted) {
+        setCurrentUser(null);
+        setAuthReady(true);
+      }
     });
-    return unsubscribe;
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
   }, []);
 
   const loginWithGoogle = async (roleKey: string = 'super_admin') => {
@@ -150,8 +253,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
       const cred = await signInWithPopup(auth, provider);
+      localTokenRef.current = null;
+      localStorage.removeItem(LOCAL_SESSION_KEY);
       localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
-      const profile = buildProfile(cred.user, roleKey);
+      const profile = buildGoogleProfile(cred.user, roleKey);
       setCurrentUser(profile);
       await syncUserDoc(profile);
     } finally {
@@ -159,36 +264,117 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     }
   };
 
-  const loginAsRole = async (roleKey: string, customName?: string) => {
+  const loginAsRole = async (
+    roleKey: string,
+    customName?: string,
+    username?: string,
+    password?: string
+  ) => {
     setLoading(true);
     try {
-      let fbUser = auth.currentUser;
-      if (!fbUser) {
-        const cred = await signInAnonymously(auth);
-        fbUser = cred.user;
+      const base = defaultProfiles[roleKey] || defaultProfiles.super_admin;
+      const cleanUser = (username || 'admin').trim();
+      const cleanPass = (password || '').trim();
+
+      if (cleanUser.length < 2 || cleanPass.length < 4) {
+        throw new Error('Identifiant ou mot de passe invalide.');
       }
+
+      let resolvedProfile: AppUserProfile;
+
+      try {
+        const res = await fetch('/api/auth/local-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: cleanUser,
+            password: cleanPass,
+            role: roleKey,
+            displayName: customName || base.displayName,
+            siteId: base.siteId,
+            siteName: base.siteName,
+            email: base.email,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Identifiant ou mot de passe incorrect.');
+        }
+        localTokenRef.current = data.token;
+        resolvedProfile = {
+          ...base,
+          uid: data.user?.uid || `LOCAL-${cleanUser.toLowerCase()}-${roleKey}`,
+          email: data.user?.email || base.email,
+          displayName: data.user?.displayName || customName || base.displayName,
+          username: cleanUser,
+          siteId: data.user?.siteId || base.siteId,
+          siteName: data.user?.siteName || base.siteName,
+          authMode: 'local',
+        };
+      } catch (err: any) {
+        // Distinguish credential validation errors from pure network offline fallback
+        const isNetworkError =
+          err instanceof TypeError || String(err?.message || '').includes('Failed to fetch');
+        if (!isNetworkError) {
+          throw err;
+        }
+        const expected = DEFAULT_LOCAL_PASSWORDS[cleanUser.toLowerCase()];
+        if (expected && cleanPass !== expected) {
+          throw new Error(`Mot de passe incorrect pour "${cleanUser}".`);
+        }
+        localTokenRef.current = null;
+        resolvedProfile = {
+          ...base,
+          uid: `LOCAL-${cleanUser.toLowerCase()}-${roleKey}`,
+          displayName: customName || base.displayName,
+          username: cleanUser,
+          authMode: 'local',
+        };
+      }
+
       localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
-      const profile = buildProfile(fbUser, roleKey, customName);
-      setCurrentUser(profile);
-      await syncUserDoc(profile);
+      localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(resolvedProfile));
+      setCurrentUser(resolvedProfile);
     } finally {
       setLoading(false);
     }
   };
 
   const switchRole = (roleKey: string) => {
-    if (!firebaseUser) return;
+    const base = defaultProfiles[roleKey] || defaultProfiles.super_admin;
     localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
-    const profile = buildProfile(firebaseUser, roleKey);
-    setCurrentUser(profile);
-    syncUserDoc(profile);
+
+    if (firebaseUser) {
+      const profile = buildGoogleProfile(firebaseUser, roleKey);
+      setCurrentUser(profile);
+      syncUserDoc(profile);
+      return;
+    }
+
+    if (currentUser) {
+      const nextProfile: AppUserProfile = {
+        ...currentUser,
+        role: base.role,
+        roleTitle: base.roleTitle,
+        siteId: base.siteId,
+        siteName: base.siteName,
+        authMode: 'local',
+      };
+      localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(nextProfile));
+      setCurrentUser(nextProfile);
+      refreshBackendLocalToken(nextProfile);
+    }
   };
 
   const logout = async () => {
     localStorage.removeItem(LOCAL_ROLE_KEY);
+    localStorage.removeItem(LOCAL_SESSION_KEY);
+    localTokenRef.current = null;
     setCurrentUser(null);
     try {
-      await fbSignOut(auth);
+      if (auth.currentUser) {
+        await fbSignOut(auth);
+      }
     } catch (e) {
       console.warn('Sign out error:', e);
     }

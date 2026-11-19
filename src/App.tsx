@@ -6,11 +6,12 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider } from './ToastContext';
+import { ThemeProvider } from './ThemeContext';
 import Login from './Login';
 import ProfessionalLayout from './ProfessionalLayout';
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const { currentUser, firebaseUser, authReady } = useAuth();
+  const { currentUser, authReady } = useAuth();
 
   if (!authReady) {
     return (
@@ -23,27 +24,29 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
     );
   }
 
-  return currentUser && firebaseUser ? <>{children}</> : <Navigate to="/login" replace />;
+  return currentUser ? <>{children}</> : <Navigate to="/login" replace />;
 };
 
 export default function App() {
   return (
-    <ToastProvider>
-      <AuthProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route path="/login" element={<Login />} />
-            <Route
-              path="/*"
-              element={
-                <ProtectedRoute>
-                  <ProfessionalLayout />
-                </ProtectedRoute>
-              }
-            />
-          </Routes>
-        </BrowserRouter>
-      </AuthProvider>
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              <Route
+                path="/*"
+                element={
+                  <ProtectedRoute>
+                    <ProfessionalLayout />
+                  </ProtectedRoute>
+                }
+              />
+            </Routes>
+          </BrowserRouter>
+        </AuthProvider>
+      </ToastProvider>
+    </ThemeProvider>
   );
 }

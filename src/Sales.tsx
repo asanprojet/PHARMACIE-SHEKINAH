@@ -1,14 +1,4 @@
 import { useEffect, useState } from 'react';
-import { db, auth } from './firebase';
-import {
-  collection,
-  onSnapshot,
-  doc,
-  writeBatch,
-  increment,
-  serverTimestamp,
-  getDoc,
-} from 'firebase/firestore';
 import {
   ShoppingCart,
   Search,
@@ -25,14 +15,16 @@ import { seedDatabase } from './seedDatabase';
 import Modal from './Modal';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
+import { formatReadableError } from './firestoreUtils';
 import {
-  OperationType,
-  handleFirestoreError,
-  formatReadableError,
-} from './firestoreUtils';
+  createErpDoc,
+  getErpSettingsDoc,
+  incrementErpDocField,
+  subscribeCollection,
+} from './lib/erpDb';
 
 export default function Sales() {
-  const { firebaseUser, authReady, currentUser } = useAuth();
+  const { authReady, currentUser } = useAuth();
   const { showToast } = useToast();
 
   const [products, setProducts] = useState<any[]>([]);
@@ -49,34 +41,31 @@ export default function Sales() {
   const [lastTicket, setLastTicket] = useState<any | null>(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState<boolean>(false);
   const [exchangeRate, setExchangeRate] = useState<number>(2230);
+  const [mobilePane, setMobilePane] = useState<'catalog' | 'split' | 'cart'>('split');
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !currentUser) return;
 
-    const inventoryRef = collection(db, 'sites', siteId, 'inventory');
-    const unsubscribe = onSnapshot(
-      inventoryRef,
-      (snapshot) => {
-        const data = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setProducts(data);
-      },
+    const unsubscribe = subscribeCollection(
+      siteId,
+      'inventory',
+      (data) => setProducts(data),
       (error) => {
         console.error('Sales inventory snapshot error:', error);
         showToast(formatReadableError(error), 'error');
       }
     );
 
-    // Load configured exchange rate if saved
-    getDoc(doc(db, 'settings', 'config'))
-      .then((snap) => {
-        if (snap.exists() && snap.data()?.financial?.exchangeRateUSDToCDF) {
-          setExchangeRate(Number(snap.data().financial.exchangeRateUSDToCDF) || 2230);
+    getErpSettingsDoc()
+      .then((cfg) => {
+        if (cfg?.financial?.exchangeRateUSDToCDF) {
+          setExchangeRate(Number(cfg.financial.exchangeRateUSDToCDF) || 2230);
         }
       })
       .catch(() => {});
 
     return unsubscribe;
-  }, [siteId, authReady, firebaseUser, showToast]);
+  }, [siteId, authReady, currentUser, showToast]);
 
   const addToCart = (product: any) => {
     const availableStock = Number(product.stockLevel) || 0;
@@ -176,21 +165,18 @@ export default function Sales() {
 
   const finalizeSale = async () => {
     if (cart.length === 0 || isProcessing) return;
-    if (!auth.currentUser) {
-      showToast('Session Firebase requise pour valider une vente.', 'error');
+    if (!currentUser) {
+      showToast('Session opérateur requise pour valider une vente.', 'error');
       return;
     }
 
     setIsProcessing(true);
-    const salesPath = `sites/${siteId}/sales`;
 
     try {
-      const batch = writeBatch(db);
-      const salesRef = collection(db, 'sites', siteId, 'sales');
-      const auditRef = collection(db, 'sites', siteId, 'auditlogs');
       const ticketId = `TCK-${Date.now().toString().slice(-6)}`;
       const cashierName =
-        currentUser?.displayName || auth.currentUser?.email || 'Caissier Titulaire';
+        currentUser.displayName || currentUser.email || 'Caissier Titulaire';
+      const nowIso = new Date().toISOString();
 
       for (const item of cart) {
         const itemPrice = Number(item.price) || 0;
@@ -198,8 +184,7 @@ export default function Sales() {
         const lineSubtotal = itemPrice * itemQty;
         const lineDiscounted = lineSubtotal * (1 - safeDiscount / 100);
 
-        const newSaleDoc = doc(salesRef);
-        batch.set(newSaleDoc, {
+        await createErpDoc(siteId, 'sales', {
           ticketId,
           productId: item.id,
           productCode: item.code || '',
@@ -212,21 +197,14 @@ export default function Sales() {
           currency,
           client: clientType,
           cashier: cashierName,
-          timestamp: serverTimestamp(),
+          timestamp: nowIso,
         });
 
-        // Atomic decrement on Firestore inventory
-        const productRef = doc(db, 'sites', siteId, 'inventory', item.id);
-        batch.update(productRef, {
-          stockLevel: increment(-itemQty),
-          updatedAt: new Date().toISOString(),
-        });
+        await incrementErpDocField(siteId, 'inventory', item.id, 'stockLevel', -itemQty);
       }
 
-      // If credit or insurance client, also create a credit dossier automatically
       if (clientType.includes('CREDIT') || clientType.includes('ASSURANCE')) {
-        const creditRef = doc(collection(db, 'sites', siteId, 'credits'));
-        batch.set(creditRef, {
+        await createErpDoc(siteId, 'credits', {
           code: `CRD-${Date.now().toString().slice(-6)}`,
           clientName: clientType,
           amountUSD: Number(netTotalUSD.toFixed(2)),
@@ -236,25 +214,17 @@ export default function Sales() {
             .toISOString()
             .split('T')[0],
           reason: `Facture Caisse ${ticketId}`,
-          createdAt: serverTimestamp(),
+          createdAt: nowIso,
         });
       }
 
-      // Tamper-proof audit log
-      const newAuditDoc = doc(auditRef);
-      batch.set(newAuditDoc, {
-        userId: auth.currentUser.email || cashierName,
+      await createErpDoc(siteId, 'auditlogs', {
+        userId: currentUser.email || cashierName,
         action: `Vente ${ticketId} : ${cart.length} ligne(s) pour $${netTotalUSD.toFixed(
           2
         )} (${netTotalCDF.toLocaleString()} FC) en ${paymentMethod}`,
-        timestamp: serverTimestamp(),
+        timestamp: nowIso,
       });
-
-      try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, salesPath);
-      }
 
       const receiptRecord = {
         id: ticketId,
@@ -301,46 +271,103 @@ export default function Sales() {
       p.barcode?.includes(searchTerm)
   );
 
+  const totalCartItems = cart.reduce((a, b) => a + (Number(b.qty) || 0), 0);
+  const showCatalog = mobilePane === 'catalog' || mobilePane === 'split';
+  const showCart = mobilePane === 'cart' || mobilePane === 'split';
+
   return (
-    <div className="flex flex-col lg:flex-row h-full min-h-[calc(100vh-130px)] bg-[#070b14] text-slate-100 font-sans select-none">
+    <div className="flex flex-col lg:flex-row min-h-full lg:h-full bg-[#070b14] text-slate-100 font-sans select-none">
+      {/* Mobile / Portrait-Tablet Segmented Switcher (< lg) */}
+      <div className="lg:hidden sticky top-0 z-20 bg-[#090d18]/95 backdrop-blur border-b border-slate-800 px-3 py-2 shrink-0">
+        <div className="grid grid-cols-3 gap-1 bg-[#0d1322] p-1 rounded-xl border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setMobilePane('catalog')}
+            className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+              mobilePane === 'catalog'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Barcode size={13} className="shrink-0" />
+            <span>Articles ({filtered.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane('split')}
+            className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+              mobilePane === 'split'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <span>Articles + Panier</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane('cart')}
+            className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap tabular-nums ${
+              mobilePane === 'cart'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <ShoppingCart size={13} className="shrink-0" />
+            <span>Panier ({totalCartItems})</span>
+          </button>
+        </div>
+      </div>
+
       {/* Left Column: Product Selection Grid */}
-      <div className="flex-1 flex flex-col p-5 border-r border-slate-800/80 overflow-y-auto">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5">
-          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-4 py-2.5 focus-within:border-blue-500">
-            <Barcode size={18} className="text-slate-400 mr-2.5 shrink-0" />
+      <div
+        className={`${
+          showCatalog ? 'flex' : 'hidden lg:flex'
+        } flex-1 flex-col p-3 sm:p-4 lg:p-5 lg:border-r border-slate-800/80 lg:overflow-y-auto min-w-0 ${
+          mobilePane === 'split' ? 'max-h-[46dvh] min-h-[210px] overflow-y-auto border-b border-slate-800 lg:max-h-none lg:min-h-0 lg:border-b-0' : ''
+        }`}
+      >
+        <div className="grid grid-cols-2 gap-2 sm:gap-3 mb-3 sm:mb-4 shrink-0">
+          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-2.5 sm:px-3.5 py-2 min-h-[40px] sm:min-h-[44px] focus-within:border-blue-500 min-w-0">
+            <Barcode size={16} className="text-slate-400 mr-2 shrink-0" />
             <input
               type="text"
               value={barcodeInput}
               onChange={(e) => setBarcodeInput(e.target.value)}
               onKeyDown={handleBarcodeScan}
-              placeholder="Scanner code-barres ou code MED... [Entrée]"
-              className="bg-transparent text-sm w-full text-slate-100 focus:outline-none placeholder-slate-500 font-mono"
+              placeholder="Code-barres..."
+              className="bg-transparent text-xs sm:text-sm w-full text-slate-100 focus:outline-none placeholder-slate-500 font-mono min-w-0"
             />
           </div>
-          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-4 py-2.5 focus-within:border-blue-500">
-            <Search size={18} className="text-slate-400 mr-2.5 shrink-0" />
+          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-2.5 sm:px-3.5 py-2 min-h-[40px] sm:min-h-[44px] focus-within:border-blue-500 min-w-0">
+            <Search size={16} className="text-slate-400 mr-2 shrink-0" />
             <input
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Rechercher désignation, DCI, forme..."
-              className="bg-transparent text-sm w-full text-slate-100 focus:outline-none placeholder-slate-500"
+              placeholder="Rechercher..."
+              className="bg-transparent text-xs sm:text-sm w-full text-slate-100 focus:outline-none placeholder-slate-500 min-w-0"
             />
             {searchTerm && (
-              <button onClick={() => setSearchTerm('')} className="text-slate-400 hover:text-white cursor-pointer">
-                <X size={16} />
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                className="text-slate-400 hover:text-white cursor-pointer p-1 shrink-0"
+                aria-label="Effacer recherche"
+              >
+                <X size={14} />
               </button>
             )}
           </div>
         </div>
 
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5 flex-1 content-start">
+        <div className="grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-2 2xl:grid-cols-3 gap-2.5 sm:gap-3.5 flex-1 content-start">
           {filtered.length === 0 ? (
-            <div className="col-span-2 py-16 text-center text-slate-500">
-              <p className="font-semibold text-slate-400">Aucun produit disponible</p>
+            <div className="col-span-full py-8 sm:py-16 text-center text-slate-500">
+              <p className="font-semibold text-slate-400 text-xs sm:text-sm">Aucun produit disponible</p>
               <button
+                type="button"
                 onClick={handleSeed}
-                className="mt-3 text-xs px-3 py-1.5 bg-blue-600/30 text-blue-400 border border-blue-500/40 rounded-lg hover:bg-blue-600/50 cursor-pointer"
+                className="mt-3 text-xs px-3.5 py-2 min-h-[38px] bg-blue-600/30 text-blue-400 border border-blue-500/40 rounded-lg hover:bg-blue-600/50 cursor-pointer"
               >
                 Générer les 12 médicaments de démonstration
               </button>
@@ -355,53 +382,54 @@ export default function Sales() {
               return (
                 <div
                   key={p.id}
-                  className={`bg-[#0c1222] border rounded-xl p-4 flex flex-col justify-between transition-all ${
+                  className={`bg-[#0c1222] border rounded-xl p-3 sm:p-4 flex flex-col justify-between transition-all min-w-0 ${
                     isRupture
                       ? 'border-rose-900/40 opacity-75'
                       : 'border-slate-800/90 hover:border-slate-700 hover:shadow-lg'
                   }`}
                 >
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="font-mono text-[11px] font-bold text-slate-400 bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-1 mb-1.5 sm:mb-2">
+                      <span className="font-mono text-[10px] sm:text-[11px] font-bold text-slate-400 bg-slate-900 px-1.5 sm:px-2 py-0.5 rounded border border-slate-800 truncate">
                         {p.code || 'MED-00'}
                       </span>
                       {isRupture ? (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                        <span className="text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 shrink-0">
                           RUPTURE
                         </span>
                       ) : isAlerte ? (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                        <span className="text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 shrink-0 tabular-nums">
                           ALERTE ({stock})
                         </span>
                       ) : (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                          STOCK: {stock}
+                        <span className="text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shrink-0 tabular-nums">
+                          STK: {stock}
                         </span>
                       )}
                     </div>
 
-                    <h3 className="font-bold text-sm text-white line-clamp-1 leading-snug">{p.name}</h3>
-                    <div className="text-[11px] text-slate-400 line-clamp-1 mt-0.5">
+                    <h3 className="font-bold text-xs sm:text-sm text-white line-clamp-1 leading-snug">{p.name}</h3>
+                    <div className="text-[10px] sm:text-[11px] text-slate-400 line-clamp-1 mt-0.5">
                       {p.brand || 'Sanofi'} · {p.category || 'Antalgique'}
                     </div>
                   </div>
 
-                  <div className="flex items-end justify-between mt-3 pt-3 border-t border-slate-800/60">
-                    <div>
-                      <div className="text-base font-mono font-bold text-blue-400 leading-tight">
+                  <div className="flex items-end justify-between mt-2.5 sm:mt-3 pt-2.5 sm:pt-3 border-t border-slate-800/60 gap-1.5">
+                    <div className="tabular-nums min-w-0">
+                      <div className="text-sm sm:text-base font-mono font-bold text-blue-400 leading-tight">
                         $ {priceUSD.toFixed(2)}
                       </div>
-                      <div className="text-[10px] font-mono text-slate-500">
+                      <div className="text-[9px] sm:text-[10px] font-mono text-slate-500 truncate">
                         {Math.round(priceUSD * exchangeRate).toLocaleString()} FC
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={() => addToCart(p)}
                       disabled={isRupture}
-                      className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+                      className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 min-h-[36px] text-[11px] sm:text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white transition-colors cursor-pointer flex items-center gap-1 shadow-sm shrink-0"
                     >
-                      <Plus size={14} /> Ajouter
+                      <Plus size={13} /> Ajouter
                     </button>
                   </div>
                 </div>
@@ -409,50 +437,70 @@ export default function Sales() {
             })
           )}
         </div>
+
+        {/* Floating Quick Cart Bar when browsing full-screen Articles on < lg */}
+        {mobilePane === 'catalog' && cart.length > 0 && (
+          <div className="lg:hidden sticky bottom-2 mt-3 z-10">
+            <button
+              type="button"
+              onClick={() => setMobilePane('cart')}
+              className="w-full min-h-[46px] px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl shadow-xl shadow-blue-950/60 border border-blue-400/30 flex items-center justify-between gap-2 text-xs font-bold cursor-pointer tabular-nums"
+            >
+              <span className="flex items-center gap-2">
+                <ShoppingCart size={16} />
+                <span>{totalCartItems} article(s) au panier</span>
+              </span>
+              <span className="flex items-center gap-1.5 bg-blue-700/80 px-2.5 py-1 rounded-lg">
+                <span>$ {netTotalUSD.toFixed(2)}</span>
+                <span>· Encaisser →</span>
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Right Column: POS Cart & Checkout Panel */}
-      <div className="w-full lg:w-[440px] bg-[#090d18] flex flex-col p-5 border-l border-slate-800/80 shrink-0">
-        <div className="flex items-center justify-between pb-3.5 mb-3 border-b border-slate-800/80">
-          <div className="flex items-center gap-2 text-sm font-bold text-white">
-            <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
-            PANIER ({cart.reduce((a, b) => a + (Number(b.qty) || 0), 0)} ARTICLES)
+      <div
+        className={`${
+          showCart ? 'flex' : 'hidden lg:flex'
+        } w-full lg:w-[380px] xl:w-[430px] bg-[#090d18] flex-col p-3.5 sm:p-4 lg:p-5 lg:border-l border-slate-800/80 lg:overflow-y-auto shrink-0`}
+      >
+        <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-2 text-sm font-bold text-white tabular-nums min-w-0">
+            <ShoppingCart size={16} className="text-blue-400 shrink-0" />
+            <span className="truncate">PANIER ({totalCartItems} ARTICLE{totalCartItems > 1 ? 'S' : ''})</span>
           </div>
-          {cart.length > 0 && (
-            <button
-              onClick={clearCart}
-              className="text-[11px] text-slate-400 hover:text-rose-400 transition-colors flex items-center gap-1 cursor-pointer"
-            >
-              <Trash2 size={13} /> Vider
-            </button>
-          )}
-        </div>
-
-        <div className="mb-4">
-          <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-            CLIENT COMPTOIR / FACTURATION
-          </span>
-          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-200">
-            <User size={15} className="text-slate-400 mr-2 shrink-0" />
-            <select
-              value={clientType}
-              onChange={(e) => setClientType(e.target.value)}
-              className="bg-transparent w-full text-slate-200 focus:outline-none cursor-pointer"
-            >
-              <option value="CLIENT COMPTOIR / ANONYME">CLIENT COMPTOIR (Espèces / Direct)</option>
-              <option value="ASSURANCE ASCOMA (80% PRIS EN CHARGE)">ASSURANCE ASCOMA (80%)</option>
-              <option value="ENTREPRISE CONVENTIONNÉE (CREDIT)">ENTREPRISE MINIÈRE (Crédit)</option>
-              <option value="PATIENT CHRONIQUE (FIDÉLITÉ GOLD)">PATIENT CHRONIQUE (Fidélité)</option>
-            </select>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {mobilePane === 'cart' && (
+              <button
+                type="button"
+                onClick={() => setMobilePane('split')}
+                className="lg:hidden text-[11px] font-semibold text-blue-400 hover:text-blue-300 bg-blue-500/10 border border-blue-500/30 px-2.5 py-1 min-h-[32px] rounded-lg cursor-pointer"
+              >
+                + Articles
+              </button>
+            )}
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={clearCart}
+                className="text-[11px] text-slate-400 hover:text-rose-400 transition-colors flex items-center gap-1 cursor-pointer min-h-[32px] px-2 rounded-lg hover:bg-slate-800/60"
+              >
+                <Trash2 size={13} /> Vider
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto space-y-2 mb-4 pr-1 min-h-[140px] max-h-[220px]">
+        {/* Cart Items Displayed Immediately */}
+        <div className="lg:flex-1 lg:overflow-y-auto space-y-2 mb-3.5 lg:pr-1 min-h-[110px] lg:max-h-[320px]">
           {cart.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-slate-500 py-8">
-              <ShoppingCart size={32} className="text-slate-700 mb-2 stroke-1" />
-              <p className="text-xs">Le panier est vide.</p>
-              <p className="text-[11px] text-slate-600">Scannez ou cliquez sur « Ajouter »</p>
+            <div className="flex flex-col items-center justify-center text-slate-500 py-6 bg-[#0d1322]/50 border border-dashed border-slate-800 rounded-xl">
+              <ShoppingCart size={28} className="text-slate-700 mb-1.5 stroke-1" />
+              <p className="text-xs font-medium text-slate-400">Le panier est vide.</p>
+              <p className="text-[11px] text-slate-500 text-center px-3">
+                Sélectionnez « Ajouter » sur un article pour commencer
+              </p>
             </div>
           ) : (
             cart.map((item) => {
@@ -463,35 +511,41 @@ export default function Sales() {
               return (
                 <div
                   key={item.id}
-                  className="bg-[#0d1424] border border-slate-800/80 rounded-xl p-3 flex items-center justify-between text-xs"
+                  className="bg-[#0d1424] border border-slate-800/80 rounded-xl p-2.5 sm:p-3 flex items-center justify-between text-xs gap-2"
                 >
-                  <div className="flex-1 mr-2">
+                  <div className="flex-1 min-w-0">
                     <div className="font-semibold text-white line-clamp-1">{item.name}</div>
-                    <div className="text-[10px] text-slate-400 font-mono">
+                    <div className="text-[10px] text-slate-400 font-mono tabular-nums">
                       $ {itemPrice.toFixed(2)} × {itemQty} ={' '}
                       <span className="text-blue-400 font-bold">$ {lineTotal.toFixed(2)}</span>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                     <button
+                      type="button"
                       onClick={() => updateCartQty(item.id, -1)}
-                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
+                      className="w-8 h-8 min-w-[32px] min-h-[32px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
+                      aria-label="Diminuer quantité"
                     >
-                      <Minus size={12} />
+                      <Minus size={13} />
                     </button>
-                    <span className="w-6 text-center font-mono font-bold text-white text-xs">{itemQty}</span>
+                    <span className="w-6 text-center font-mono font-bold text-white text-xs tabular-nums">{itemQty}</span>
                     <button
+                      type="button"
                       onClick={() => updateCartQty(item.id, 1)}
-                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
+                      className="w-8 h-8 min-w-[32px] min-h-[32px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
+                      aria-label="Augmenter quantité"
                     >
-                      <Plus size={12} />
+                      <Plus size={13} />
                     </button>
                     <button
+                      type="button"
                       onClick={() => removeFromCart(item.id)}
-                      className="ml-1 text-slate-500 hover:text-rose-400 p-1 cursor-pointer"
+                      className="ml-0.5 text-slate-500 hover:text-rose-400 min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg hover:bg-slate-800/60 cursor-pointer"
+                      aria-label="Retirer du panier"
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={14} />
                     </button>
                   </div>
                 </div>
@@ -500,22 +554,43 @@ export default function Sales() {
           )}
         </div>
 
+        <div className="mb-3">
+          <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+            CLIENT COMPTOIR / FACTURATION
+          </span>
+          <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-3 min-h-[40px] text-xs font-medium text-slate-200">
+            <User size={15} className="text-slate-400 mr-2 shrink-0" />
+            <select
+              value={clientType}
+              onChange={(e) => setClientType(e.target.value)}
+              className="bg-transparent w-full py-2 text-slate-200 focus:outline-none cursor-pointer min-w-0"
+            >
+              <option value="CLIENT COMPTOIR / ANONYME">CLIENT COMPTOIR (Espèces / Direct)</option>
+              <option value="ASSURANCE ASCOMA (80% PRIS EN CHARGE)">ASSURANCE ASCOMA (80%)</option>
+              <option value="ENTREPRISE CONVENTIONNÉE (CREDIT)">ENTREPRISE MINIÈRE (Crédit)</option>
+              <option value="PATIENT CHRONIQUE (FIDÉLITÉ GOLD)">PATIENT CHRONIQUE (Fidélité)</option>
+            </select>
+          </div>
+        </div>
+
         <div className="space-y-3 pt-3 border-t border-slate-800/90 text-xs">
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
             <div>
               <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">DEVISE VENTE</span>
-              <div className="flex bg-[#0d1322] border border-slate-800 rounded-lg p-1">
+              <div className="flex bg-[#0d1322] border border-slate-800 rounded-lg p-1 min-h-[40px]">
                 <button
+                  type="button"
                   onClick={() => setCurrency('USD')}
-                  className={`flex-1 py-1 text-[11px] font-bold rounded cursor-pointer ${
+                  className={`flex-1 py-1.5 text-[11px] font-bold rounded cursor-pointer ${
                     currency === 'USD' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
                   }`}
                 >
                   USD ($)
                 </button>
                 <button
+                  type="button"
                   onClick={() => setCurrency('CDF')}
-                  className={`flex-1 py-1 text-[11px] font-bold rounded cursor-pointer ${
+                  className={`flex-1 py-1.5 text-[11px] font-bold rounded cursor-pointer ${
                     currency === 'CDF' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
                   }`}
                 >
@@ -529,7 +604,7 @@ export default function Sales() {
               <select
                 value={paymentMethod}
                 onChange={(e) => setPaymentMethod(e.target.value as any)}
-                className="w-full bg-[#0d1322] border border-slate-800 rounded-lg py-1.5 px-2 text-[11px] font-semibold text-slate-200 focus:outline-none cursor-pointer"
+                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-2.5 text-[11px] font-semibold text-slate-200 focus:outline-none cursor-pointer"
               >
                 <option value="ESPECES">Espèces (Cash)</option>
                 <option value="AIRTEL">Airtel Money</option>
@@ -540,7 +615,7 @@ export default function Sales() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
             <div>
               <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">REMISE (%)</span>
               <input
@@ -551,17 +626,18 @@ export default function Sales() {
                 onChange={(e) =>
                   setDiscountPercent(Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0)))
                 }
-                className="w-full bg-[#0d1322] border border-slate-800 rounded-lg py-1.5 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
               <div className="flex justify-between items-center mb-1">
                 <span className="text-[10px] font-bold text-slate-500 uppercase">MONTANT REÇU</span>
                 <button
+                  type="button"
                   onClick={() =>
                     setAmountReceived(String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF))
                   }
-                  className="text-[9px] text-blue-400 hover:underline cursor-pointer"
+                  className="text-[10px] text-blue-400 hover:underline cursor-pointer"
                 >
                   [Exact]
                 </button>
@@ -571,13 +647,13 @@ export default function Sales() {
                 placeholder={String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF)}
                 value={amountReceived}
                 onChange={(e) => setAmountReceived(e.target.value)}
-                className="w-full bg-[#0d1322] border border-slate-800 rounded-lg py-1.5 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
 
           {amountReceived && (
-            <div className="flex justify-between items-center px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-[11px] font-mono">
+            <div className="flex justify-between items-center px-3 py-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-[11px] font-mono tabular-nums">
               <span className="text-slate-300">Rendu Monnaie :</span>
               <span className="font-bold text-emerald-400">
                 {currency === 'USD'
@@ -587,7 +663,7 @@ export default function Sales() {
             </div>
           )}
 
-          <div className="py-2.5 px-3.5 bg-[#0e1627] rounded-xl border border-blue-500/30 flex items-center justify-between">
+          <div className="py-2.5 px-3.5 bg-[#0e1627] rounded-xl border border-blue-500/30 flex items-center justify-between gap-2 tabular-nums">
             <div>
               <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
                 NET À PAYER :
@@ -597,7 +673,7 @@ export default function Sales() {
               </span>
             </div>
             <div className="text-right">
-              <div className="text-2xl font-mono font-extrabold text-white tracking-tight leading-none">
+              <div className="text-xl sm:text-2xl font-mono font-extrabold text-white tracking-tight leading-none">
                 $ {netTotalUSD.toFixed(2)}
               </div>
               <div className="text-xs font-mono font-bold text-emerald-400 mt-0.5">
@@ -607,9 +683,10 @@ export default function Sales() {
           </div>
 
           <button
+            type="button"
             onClick={finalizeSale}
             disabled={cart.length === 0 || isProcessing}
-            className="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800/80 disabled:text-slate-600 font-bold text-sm text-white shadow-lg shadow-blue-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
+            className="w-full py-3.5 min-h-[48px] rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800/80 disabled:text-slate-600 font-bold text-sm text-white shadow-lg shadow-blue-600/20 transition-all cursor-pointer flex items-center justify-center gap-2"
           >
             <Receipt size={18} />
             {isProcessing ? 'Enregistrement de la vente...' : 'Valider la Vente et Imprimer Ticket'}
@@ -676,16 +753,18 @@ export default function Sales() {
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-800 flex gap-2">
+            <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row gap-2">
               <button
+                type="button"
                 onClick={() => window.print()}
-                className="flex-1 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+                className="flex-1 min-h-[42px] py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Printer size={16} /> Imprimer Ticket
               </button>
               <button
+                type="button"
                 onClick={() => setIsReceiptModalOpen(false)}
-                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl cursor-pointer"
+                className="min-h-[42px] px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl cursor-pointer"
               >
                 Fermer
               </button>

@@ -1,16 +1,4 @@
 import { useEffect, useState } from 'react';
-import { db } from './firebase';
-import {
-  collection,
-  onSnapshot,
-  query,
-  orderBy,
-  doc,
-  updateDoc,
-  addDoc,
-  deleteDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
 import {
   FileText,
   Search,
@@ -25,14 +13,22 @@ import {
 import Modal from './Modal';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
-import { OperationType, handleFirestoreError, formatReadableError } from './firestoreUtils';
+import { formatReadableError } from './firestoreUtils';
+import {
+  createErpDoc,
+  deleteErpDoc,
+  subscribeCollection,
+  subscribeErpSettingsDoc,
+  toDateValue,
+  updateErpDoc,
+} from './lib/erpDb';
 
 interface InvoicesAndCreditsProps {
   initialTab?: 'invoices' | 'credits';
 }
 
 export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsProps) {
-  const { authReady, firebaseUser, currentUser } = useAuth();
+  const { authReady, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
   const siteId = currentUser?.siteId || 'site1';
 
@@ -68,67 +64,41 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
   }, [initialTab]);
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !currentUser) return;
 
-    const salesRef = collection(db, 'sites', siteId, 'sales');
-    const qSales = query(salesRef, orderBy('timestamp', 'desc'));
-    const unsubsSales = onSnapshot(
-      qSales,
-      (snap) => {
-        setSales(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
-      (err) => {
-        showToast(formatReadableError(err), 'error');
-        try {
-          handleFirestoreError(err, OperationType.LIST, `sites/${siteId}/sales`);
-        } catch {
-          // logged
-        }
-      }
+    const unsubsSales = subscribeCollection(
+      siteId,
+      'sales',
+      (items) => setSales(items),
+      (err) => showToast(formatReadableError(err), 'error'),
+      { orderByField: 'timestamp', orderDirection: 'desc' }
     );
 
-    const creditsRef = collection(db, 'sites', siteId, 'credits');
-    const unsubsCredits = onSnapshot(
-      creditsRef,
-      (snap) => {
-        setCredits(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
-      (err) => {
-        showToast(formatReadableError(err), 'error');
-        try {
-          handleFirestoreError(err, OperationType.LIST, `sites/${siteId}/credits`);
-        } catch {
-          // logged
-        }
-      }
+    const unsubsCredits = subscribeCollection(
+      siteId,
+      'credits',
+      (items) => setCredits(items),
+      (err) => showToast(formatReadableError(err), 'error')
     );
 
-    const unsubsSettings = onSnapshot(
-      doc(db, 'settings', 'config'),
-      (snap) => {
-        if (snap.exists()) {
-          const rate = snap.data()?.financial?.exchangeRateUSDToCDF;
-          if (typeof rate === 'number' && rate > 0) setExchangeRate(rate);
-        }
-      },
-      () => {
-        // optional settings listener fallback
-      }
-    );
+    const unsubsSettings = subscribeErpSettingsDoc((cfg) => {
+      const rate = cfg?.financial?.exchangeRateUSDToCDF;
+      if (typeof rate === 'number' && rate > 0) setExchangeRate(rate);
+    });
 
     return () => {
       unsubsSales();
       unsubsCredits();
       unsubsSettings();
     };
-  }, [authReady, firebaseUser, siteId, showToast]);
+  }, [authReady, currentUser, siteId, showToast]);
 
   const logAction = async (action: string) => {
     try {
-      await addDoc(collection(db, 'sites', siteId, 'auditlogs'), {
-        userId: currentUser?.email || firebaseUser?.email || 'Comptable',
+      await createErpDoc(siteId, 'auditlogs', {
+        userId: currentUser?.email || currentUser?.displayName || 'Comptable',
         action,
-        timestamp: serverTimestamp(),
+        timestamp: new Date().toISOString(),
       });
     } catch (err) {
       console.warn('Audit log skipped:', err);
@@ -149,12 +119,11 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
   const handleSaveInvoiceEdit = async () => {
     if (!editingInvoice) return;
     setIsSubmitting(true);
-    const path = `sites/${siteId}/sales/${editingInvoice.id}`;
     try {
-      await updateDoc(doc(db, 'sites', siteId, 'sales', editingInvoice.id), {
+      await updateErpDoc(siteId, 'sales', editingInvoice.id, {
         client: editInvClient.trim() || 'Client Comptoir',
         paymentMethod: editInvPayment,
-        updatedAt: serverTimestamp(),
+        updatedAt: new Date().toISOString(),
       });
       await logAction(
         `Modification Facture ${editingInvoice.ticketId || editingInvoice.id} : client=${editInvClient}, mode=${editInvPayment}`
@@ -163,11 +132,6 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
       setEditingInvoice(null);
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      } catch {
-        // logged
-      }
     } finally {
       setIsSubmitting(false);
     }
@@ -176,26 +140,20 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
   const handleDeleteInvoice = async (sale: any) => {
     const confirmed = await confirmAction({
       title: 'Annuler et supprimer la facture ?',
-      message: `Voulez-vous vraiment supprimer la facture ${sale.ticketId || sale.id} (${sale.name || 'Vente'}) de la base Cloud ? Cette action sera tracée dans le journal d'audit.`,
+      message: `Voulez-vous vraiment supprimer la facture ${sale.ticketId || sale.id} (${sale.name || 'Vente'}) du registre ERP ? Cette action sera tracée dans le journal d'audit.`,
       confirmLabel: 'Supprimer la facture',
       danger: true,
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/sales/${sale.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'sales', sale.id));
+      await deleteErpDoc(siteId, 'sales', sale.id);
       await logAction(
         `Suppression / Annulation Facture ${sale.ticketId || sale.id} ($${(sale.totalUSD || sale.amount || 0).toFixed(2)})`
       );
       showToast('Facture supprimée du registre.', 'info');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch {
-        // logged
-      }
     }
   };
 
@@ -232,17 +190,17 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
 
     setIsSubmitting(true);
     try {
+      const nowIso = new Date().toISOString();
       if (editingCredit) {
-        const path = `sites/${siteId}/credits/${editingCredit.id}`;
-        await updateDoc(doc(db, 'sites', siteId, 'credits', editingCredit.id), {
+        await updateErpDoc(siteId, 'credits', editingCredit.id, {
           clientName: creditClient.trim(),
           amountUSD,
           amountCDF: Math.round(amountUSD * exchangeRate),
           dueDate: creditDueDate || editingCredit.dueDate,
           reason: creditReason.trim() || 'Traitement pharmacie',
           status: creditStatus,
-          updatedAt: serverTimestamp(),
-          ...(creditStatus === 'REGLE' ? { settledAt: serverTimestamp() } : {}),
+          updatedAt: nowIso,
+          ...(creditStatus === 'REGLE' ? { settledAt: nowIso } : {}),
         });
         await logAction(
           `Modification Crédit ${editingCredit.code || editingCredit.id} : ${creditClient} ($${amountUSD.toFixed(2)}, ${creditStatus})`
@@ -250,7 +208,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
         showToast('Dossier crédit mis à jour.', 'success');
       } else {
         const refCode = `CRD-${Date.now().toString().slice(-6)}`;
-        await addDoc(collection(db, 'sites', siteId, 'credits'), {
+        await createErpDoc(siteId, 'credits', {
           code: refCode,
           clientName: creditClient.trim(),
           amountUSD,
@@ -258,7 +216,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
           status: creditStatus,
           dueDate: creditDueDate || new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString().split('T')[0],
           reason: creditReason.trim() || 'Traitement pharmacie',
-          createdAt: serverTimestamp(),
+          createdAt: nowIso,
         });
         await logAction(`Nouveau crédit accordé : ${refCode} - ${creditClient} ($${amountUSD.toFixed(2)})`);
         showToast(`Créance ${refCode} enregistrée.`, 'success');
@@ -270,36 +228,21 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
       setCreditAmount('');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(
-          err,
-          editingCredit ? OperationType.UPDATE : OperationType.CREATE,
-          editingCredit ? `sites/${siteId}/credits/${editingCredit.id}` : `sites/${siteId}/credits`
-        );
-      } catch {
-        // logged
-      }
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const markCreditPaid = async (creditId: string, clientName: string, amountUSD: number) => {
-    const path = `sites/${siteId}/credits/${creditId}`;
     try {
-      await updateDoc(doc(db, 'sites', siteId, 'credits', creditId), {
+      await updateErpDoc(siteId, 'credits', creditId, {
         status: 'REGLE',
-        settledAt: serverTimestamp(),
+        settledAt: new Date().toISOString(),
       });
       await logAction(`Règlement crédit client : ${clientName} ($${(amountUSD || 0).toFixed(2)})`);
       showToast(`Crédit de ${clientName} marqué comme réglé.`, 'success');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      } catch {
-        // logged
-      }
     }
   };
 
@@ -312,18 +255,12 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/credits/${credit.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'credits', credit.id));
+      await deleteErpDoc(siteId, 'credits', credit.id);
       await logAction(`Suppression Dossier Crédit ${credit.code || credit.id} (${credit.clientName})`);
       showToast('Dossier crédit supprimé.', 'info');
     } catch (err) {
       showToast(formatReadableError(err), 'error');
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch {
-        // logged
-      }
     }
   };
 
@@ -341,11 +278,11 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
   );
 
   return (
-    <div className="p-6 bg-[#070b14] text-slate-100 min-h-screen font-sans space-y-6">
+    <div className="p-3.5 sm:p-5 lg:p-6 bg-[#070b14] text-slate-100 min-h-full font-sans space-y-5 lg:space-y-6">
       {/* Header and Subnav */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 pb-4 border-b border-slate-800">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
             REGISTRE DES FACTURES DE VENTES & CRÉDITS CLIENTS
           </h1>
           <p className="text-xs text-slate-400">
@@ -353,19 +290,21 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="flex bg-[#0c1220] border border-slate-800 p-1 rounded-xl text-xs font-semibold">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+          <div className="flex bg-[#0c1220] border border-slate-800 p-1 rounded-xl text-xs font-semibold overflow-x-auto max-w-full scrollbar-none">
             <button
+              type="button"
               onClick={() => setActiveSubTab('invoices')}
-              className={`px-4 py-2 rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+              className={`px-3.5 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
                 activeSubTab === 'invoices' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <FileText size={15} /> Factures Ventes ({sales.length})
+              <FileText size={15} /> Factures ({sales.length})
             </button>
             <button
+              type="button"
               onClick={() => setActiveSubTab('credits')}
-              className={`px-4 py-2 rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+              className={`px-3.5 py-2 min-h-[36px] rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
                 activeSubTab === 'credits' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -375,8 +314,9 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
 
           {activeSubTab === 'credits' && (
             <button
+              type="button"
               onClick={openCreateCreditModal}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5"
+              className="min-h-[40px] justify-center px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shrink-0"
             >
               + Nouveau Dossier Crédit
             </button>
@@ -385,7 +325,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
       </div>
 
       {/* Search Input Bar */}
-      <div className="flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl px-4 py-2.5 focus-within:border-blue-500">
+      <div className="flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl px-4 min-h-[44px] focus-within:border-blue-500">
         <Search size={18} className="text-slate-400 mr-2.5 shrink-0" />
         <input
           type="text"
@@ -393,13 +333,18 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
           onChange={(e) => setSearchTerm(e.target.value)}
           placeholder={
             activeSubTab === 'invoices'
-              ? 'Recherche par numéro de ticket (ex: TCK-...), médicament ou client...'
-              : 'Recherche par nom du patient, entreprise conventionnée ou référence...'
+              ? 'Recherche par numéro de ticket, médicament ou client...'
+              : 'Recherche par patient, entreprise ou référence...'
           }
-          className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+          className="w-full py-2.5 bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none min-w-0"
         />
         {searchTerm && (
-          <button onClick={() => setSearchTerm('')} className="text-slate-400 hover:text-white cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setSearchTerm('')}
+            className="text-slate-400 hover:text-white cursor-pointer p-1"
+            aria-label="Effacer recherche"
+          >
             <X size={16} />
           </button>
         )}
@@ -407,7 +352,75 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
 
       {/* VIEW 1: FACTURES VENTES TABLE */}
       {activeSubTab === 'invoices' && (
-        <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+        <>
+          <div className="md:hidden space-y-2.5">
+            {filteredSales.length === 0 ? (
+              <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+                <p className="text-sm font-semibold text-slate-400">Aucune facture enregistrée pour le moment</p>
+                <p className="text-xs mt-1">Les encaissements réalisés à la Caisse s'afficheront ici.</p>
+              </div>
+            ) : (
+              filteredSales.map((sale) => (
+                <div key={sale.id} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-xs font-bold text-blue-400">
+                        {sale.ticketId || `TCK-${sale.id.slice(-6)}`}
+                      </span>
+                      <h3 className="font-semibold text-sm text-white truncate">{sale.name}</h3>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {sale.client || 'Client Comptoir'} · {toDateValue(sale.timestamp)?.toLocaleString() || 'Récemment'}
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 border border-slate-700 text-slate-300 shrink-0">
+                      {sale.paymentMethod || 'ESPECES'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 py-2 border-y border-slate-800/70 text-xs tabular-nums">
+                    <div>
+                      <span className="text-[10px] text-slate-500 uppercase block">Qté</span>
+                      <span className="font-mono font-bold text-white">{sale.quantity || 1}</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="font-mono font-bold text-emerald-400 text-sm block">
+                        $ {(sale.totalUSD || sale.amount || 0).toFixed(2)}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {Math.round((sale.totalUSD || sale.amount || 0) * exchangeRate).toLocaleString()} FC
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => viewInvoiceDetail(sale)}
+                      className="min-h-[38px] px-2.5 bg-blue-600/20 text-blue-400 border border-blue-500/30 rounded-lg hover:bg-blue-600 hover:text-white flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer"
+                    >
+                      <Printer size={14} /> Ticket
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditInvoiceModal(sale)}
+                      className="min-h-[38px] px-2.5 bg-amber-600/20 text-amber-400 border border-amber-500/30 rounded-lg hover:bg-amber-600 hover:text-white flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer"
+                    >
+                      <Edit3 size={14} /> Modifier
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteInvoice(sale)}
+                      className="min-h-[38px] px-2.5 bg-rose-600/20 text-rose-400 border border-rose-500/30 rounded-lg hover:bg-rose-600 hover:text-white flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer"
+                    >
+                      <Trash2 size={14} /> Suppr.
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -438,7 +451,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
                         {sale.ticketId || `TCK-${sale.id.slice(-6)}`}
                       </td>
                       <td className="py-3 px-4 text-slate-400 font-mono">
-                        {sale.timestamp?.toDate ? sale.timestamp.toDate().toLocaleString() : 'Récemment'}
+                        {toDateValue(sale.timestamp)?.toLocaleString() || 'Récemment'}
                       </td>
                       <td className="py-3 px-4 font-medium text-white">
                         {sale.client || 'Client Comptoir'}
@@ -495,11 +508,87 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
             </table>
           </div>
         </div>
+        </>
       )}
 
       {/* VIEW 2: CREDITS CLIENTS & ASSURANCES TABLE */}
       {activeSubTab === 'credits' && (
-        <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+        <>
+          <div className="md:hidden space-y-2.5">
+            {filteredCredits.length === 0 ? (
+              <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+                <p className="text-sm font-semibold text-slate-400">Aucun dossier de crédit enregistré</p>
+                <p className="text-xs mt-1">Créez un dossier crédit ci-dessus pour ajouter une créance.</p>
+              </div>
+            ) : (
+              filteredCredits.map((c) => {
+                const isPaid = c.status === 'REGLE';
+                return (
+                  <div key={c.id} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono text-xs font-bold text-blue-400">{c.code || 'CRD-0001'}</span>
+                        <h3 className="font-semibold text-sm text-white truncate">{c.clientName}</h3>
+                        <p className="text-[11px] text-slate-400 truncate">{c.reason || 'Traitement pharmacie'}</p>
+                      </div>
+                      {isPaid ? (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shrink-0">
+                          RÉGLÉ
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 shrink-0">
+                          EN ATTENTE
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 py-2 border-y border-slate-800/70 text-xs tabular-nums">
+                      <div>
+                        <span className="text-[10px] text-slate-500 uppercase block">Échéance</span>
+                        <span className="font-mono text-slate-300">{c.dueDate || 'Non définie'}</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="font-mono font-bold text-white text-sm block">$ {(c.amountUSD || 0).toFixed(2)}</span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {(c.amountCDF || Math.round((c.amountUSD || 0) * exchangeRate)).toLocaleString()} FC
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {!isPaid && (
+                        <button
+                          type="button"
+                          onClick={() => markCreditPaid(c.id, c.clientName, c.amountUSD)}
+                          className="flex-1 min-h-[38px] px-3 py-1.5 bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 rounded-lg hover:bg-emerald-600 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <CheckCircle size={14} /> Régler
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openEditCreditModal(c)}
+                        className="min-h-[38px] min-w-[38px] px-2.5 bg-amber-600/20 text-amber-400 border border-amber-500/30 rounded-lg hover:bg-amber-600 hover:text-white flex items-center justify-center cursor-pointer"
+                        aria-label="Modifier crédit"
+                      >
+                        <Edit3 size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCredit(c)}
+                        className="min-h-[38px] min-w-[38px] px-2.5 bg-rose-600/20 text-rose-400 border border-rose-500/30 rounded-lg hover:bg-rose-600 hover:text-white flex items-center justify-center cursor-pointer"
+                        aria-label="Supprimer crédit"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -591,6 +680,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
             </table>
           </div>
         </div>
+        </>
       )}
 
       {/* Modal 1: Invoice / Ticket Print View */}
@@ -605,7 +695,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               <div className="font-bold text-white text-sm">SHEKINAH PHARMA</div>
               <div className="text-slate-400">Kinshasa - RDC · Tél: +243 81 000 0000</div>
               <div className="text-slate-400 text-[10px]">
-                Date : {selectedInvoice.timestamp?.toDate ? selectedInvoice.timestamp.toDate().toLocaleString() : new Date().toLocaleString()}
+                Date : {toDateValue(selectedInvoice.timestamp)?.toLocaleString() || new Date().toLocaleString()}
               </div>
             </div>
 
@@ -716,7 +806,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Montant de la Créance (USD)</label>
               <input
@@ -726,7 +816,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
                 value={creditAmount}
                 onChange={(e) => setCreditAmount(e.target.value)}
                 placeholder="Ex: 85.00"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div>
@@ -734,7 +824,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               <select
                 value={creditStatus}
                 onChange={(e) => setCreditStatus(e.target.value as 'EN_ATTENTE' | 'REGLE')}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none cursor-pointer"
               >
                 <option value="EN_ATTENTE">EN ATTENTE</option>
                 <option value="REGLE">RÉGLÉ</option>
@@ -748,7 +838,7 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               type="date"
               value={creditDueDate}
               onChange={(e) => setCreditDueDate(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+              className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
             />
           </div>
 
@@ -758,14 +848,15 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               type="text"
               value={creditReason}
               onChange={(e) => setCreditReason(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+              className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
             />
           </div>
 
           <button
+            type="button"
             onClick={handleSaveCredit}
             disabled={!creditClient || !creditAmount || isSubmitting}
-            className="w-full mt-2 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
+            className="w-full min-h-[44px] mt-2 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
           >
             <UserCheck size={16} />
             {isSubmitting

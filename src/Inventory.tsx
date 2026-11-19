@@ -1,14 +1,4 @@
 import { useEffect, useState } from 'react';
-import { db, auth } from './firebase';
-import {
-  collection,
-  onSnapshot,
-  doc,
-  updateDoc,
-  addDoc,
-  deleteDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
 import {
   Search,
   Plus,
@@ -26,14 +16,17 @@ import { seedDatabase } from './seedDatabase';
 import Modal from './Modal';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
+import { formatReadableError } from './firestoreUtils';
 import {
-  OperationType,
-  handleFirestoreError,
-  formatReadableError,
-} from './firestoreUtils';
+  createErpDoc,
+  deleteErpDoc,
+  getEngineDisplayLabel,
+  subscribeCollection,
+  updateErpDoc,
+} from './lib/erpDb';
 
 export default function Inventory() {
-  const { firebaseUser, authReady } = useAuth();
+  const { authReady, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
 
   const [products, setProducts] = useState<any[]>([]);
@@ -71,30 +64,26 @@ export default function Inventory() {
   const [formPrescription, setFormPrescription] = useState(false);
 
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-    const path = `sites/${siteId}/inventory`;
-    const inventoryRef = collection(db, 'sites', siteId, 'inventory');
-    const unsubscribe = onSnapshot(
-      inventoryRef,
-      (snapshot) => {
-        const data = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setProducts(data);
-      },
+    if (!authReady || !currentUser) return;
+    const unsubscribe = subscribeCollection(
+      siteId,
+      'inventory',
+      (data) => setProducts(data),
       (error) => {
         console.error('Inventory snapshot error:', error);
         showToast(formatReadableError(error), 'error');
       }
     );
     return unsubscribe;
-  }, [siteId, authReady, firebaseUser, showToast]);
+  }, [siteId, authReady, currentUser, showToast]);
 
   const logAction = async (action: string) => {
-    if (!auth.currentUser) return;
+    if (!currentUser) return;
     try {
-      await addDoc(collection(db, 'sites', siteId, 'auditlogs'), {
-        userId: auth.currentUser.email || auth.currentUser.uid,
+      await createErpDoc(siteId, 'auditlogs', {
+        userId: currentUser.email || currentUser.displayName || currentUser.uid,
         action,
-        timestamp: serverTimestamp(),
+        timestamp: new Date().toISOString(),
       });
     } catch (e) {
       console.warn('Audit log skipped:', e);
@@ -168,16 +157,11 @@ export default function Inventory() {
           return;
         }
         const equivCDF = Math.round(parsedPrice * exchangeRate);
-        const path = `sites/${siteId}/inventory/${selectedProduct.id}`;
-        try {
-          await updateDoc(doc(db, 'sites', siteId, 'inventory', selectedProduct.id), {
-            price: parsedPrice,
-            equivCDF,
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await updateErpDoc(siteId, 'inventory', selectedProduct.id, {
+          price: parsedPrice,
+          equivCDF,
+          updatedAt: new Date().toISOString(),
+        });
 
         await logAction(
           `Ajustement prix: ${selectedProduct.name} fixé à $${parsedPrice.toFixed(2)} (${equivCDF.toLocaleString()} FC)`
@@ -192,16 +176,11 @@ export default function Inventory() {
         }
         const currentStock = Number(selectedProduct.stockLevel) || 0;
         const newStock = stockMode === 'add' ? currentStock + qtyVal : Math.max(0, qtyVal);
-        const path = `sites/${siteId}/inventory/${selectedProduct.id}`;
 
-        try {
-          await updateDoc(doc(db, 'sites', siteId, 'inventory', selectedProduct.id), {
-            stockLevel: newStock,
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await updateErpDoc(siteId, 'inventory', selectedProduct.id, {
+          stockLevel: newStock,
+          updatedAt: new Date().toISOString(),
+        });
 
         await logAction(
           `Ajustement stock: ${selectedProduct.name} (${currentStock} → ${newStock} unités)`
@@ -219,46 +198,38 @@ export default function Inventory() {
         const pMinStock = parseInt(formMinStock, 10) || 5;
         const code = formCode.trim() || `MED${Date.now().toString().slice(-4)}`;
         const lotNo = formLot.trim() || `LT-${Math.floor(1000 + Math.random() * 9000)}`;
-        const invPath = `sites/${siteId}/inventory`;
 
-        let createdId = '';
-        try {
-          const docRef = await addDoc(collection(db, 'sites', siteId, 'inventory'), {
-            code,
-            barcode: formBarcode.trim() || `34009${Date.now().toString().slice(-8)}`,
-            name: formName.trim(),
-            formDosage: formDosage.trim() || 'Comprimés / Sirop',
-            category: formCategory,
-            brand: formBrand.trim() || 'Laboratoire Agréé',
-            stockLevel: pStock,
-            minStock: pMinStock,
-            purchasePriceUSD: pPurchase,
-            price: pPrice,
-            equivCDF: Math.round(pPrice * exchangeRate),
-            unit: formUnit.trim() || 'Unité',
-            prescriptionRequired: formPrescription,
-            expiryDate: formExpiry || '2028-01-01',
-            lotNumber: lotNo,
-            updatedAt: new Date().toISOString(),
-          });
-          createdId = docRef.id;
+        const created = await createErpDoc(siteId, 'inventory', {
+          code,
+          barcode: formBarcode.trim() || `34009${Date.now().toString().slice(-8)}`,
+          name: formName.trim(),
+          formDosage: formDosage.trim() || 'Comprimés / Sirop',
+          category: formCategory,
+          brand: formBrand.trim() || 'Laboratoire Agréé',
+          stockLevel: pStock,
+          minStock: pMinStock,
+          purchasePriceUSD: pPurchase,
+          price: pPrice,
+          equivCDF: Math.round(pPrice * exchangeRate),
+          unit: formUnit.trim() || 'Unité',
+          prescriptionRequired: formPrescription,
+          expiryDate: formExpiry || '2028-01-01',
+          lotNumber: lotNo,
+          updatedAt: new Date().toISOString(),
+        });
 
-          // Create corresponding FEFO lot
-          await addDoc(collection(db, 'sites', siteId, 'lots'), {
-            productId: createdId,
-            productCode: code,
-            productName: formName.trim(),
-            lotNumber: lotNo.toUpperCase(),
-            expiryDate: formExpiry || '2028-01-01',
-            quantity: pStock,
-            initialQuantity: pStock,
-            storageLocation: 'Rayon Principal',
-            quarantineStatus: 'DISPONIBLE',
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, invPath);
-        }
+        await createErpDoc(siteId, 'lots', {
+          productId: created.id,
+          productCode: code,
+          productName: formName.trim(),
+          lotNumber: lotNo.toUpperCase(),
+          expiryDate: formExpiry || '2028-01-01',
+          quantity: pStock,
+          initialQuantity: pStock,
+          storageLocation: 'Rayon Principal',
+          quarantineStatus: 'DISPONIBLE',
+          createdAt: new Date().toISOString(),
+        });
 
         await logAction(`Création nouvel article: ${code} - ${formName.trim()} ($${pPrice.toFixed(2)})`);
         showToast(`Article "${formName.trim()}" ajouté au catalogue avec succès.`);
@@ -272,30 +243,25 @@ export default function Inventory() {
         const pPurchase = parseFloat(formPurchase) || 0;
         const pStock = parseInt(formStock, 10) || 0;
         const pMinStock = parseInt(formMinStock, 10) || 5;
-        const path = `sites/${siteId}/inventory/${selectedProduct.id}`;
 
-        try {
-          await updateDoc(doc(db, 'sites', siteId, 'inventory', selectedProduct.id), {
-            code: formCode.trim(),
-            barcode: formBarcode.trim(),
-            name: formName.trim(),
-            formDosage: formDosage.trim(),
-            category: formCategory,
-            brand: formBrand.trim(),
-            stockLevel: Math.max(0, pStock),
-            minStock: Math.max(0, pMinStock),
-            purchasePriceUSD: Math.max(0, pPurchase),
-            price: Math.max(0, pPrice),
-            equivCDF: Math.round(Math.max(0, pPrice) * exchangeRate),
-            unit: formUnit.trim() || 'Unité',
-            prescriptionRequired: formPrescription,
-            expiryDate: formExpiry,
-            lotNumber: formLot.trim(),
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await updateErpDoc(siteId, 'inventory', selectedProduct.id, {
+          code: formCode.trim(),
+          barcode: formBarcode.trim(),
+          name: formName.trim(),
+          formDosage: formDosage.trim(),
+          category: formCategory,
+          brand: formBrand.trim(),
+          stockLevel: Math.max(0, pStock),
+          minStock: Math.max(0, pMinStock),
+          purchasePriceUSD: Math.max(0, pPurchase),
+          price: Math.max(0, pPrice),
+          equivCDF: Math.round(Math.max(0, pPrice) * exchangeRate),
+          unit: formUnit.trim() || 'Unité',
+          prescriptionRequired: formPrescription,
+          expiryDate: formExpiry,
+          lotNumber: formLot.trim(),
+          updatedAt: new Date().toISOString(),
+        });
 
         await logAction(`Modification fiche article: ${formCode} - ${formName.trim()}`);
         showToast(`Article "${formName.trim()}" mis à jour.`);
@@ -317,17 +283,12 @@ export default function Inventory() {
     });
     if (!confirmed) return;
 
-    const path = `sites/${siteId}/inventory/${product.id}`;
     try {
-      await deleteDoc(doc(db, 'sites', siteId, 'inventory', product.id));
+      await deleteErpDoc(siteId, 'inventory', product.id);
       await logAction(`Suppression article catalogue: ${product.code || product.id} - ${product.name}`);
       showToast(`Article "${product.name}" supprimé.`, 'info');
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      } catch (wrapped) {
-        showToast(formatReadableError(wrapped), 'error');
-      }
+      showToast(formatReadableError(err), 'error');
     }
   };
 
@@ -369,65 +330,72 @@ export default function Inventory() {
   const inRuptureCount = products.filter((p) => Number(p.stockLevel ?? 0) === 0).length;
 
   return (
-    <div className="p-6 bg-[#090d16] text-slate-100 min-h-screen font-sans">
+    <div className="p-3.5 sm:p-5 lg:p-6 bg-[#090d16] text-slate-100 min-h-full font-sans">
       {/* Subheader Title & Action Row */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6 pb-4 border-b border-slate-800/80">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-blue-600/10 border border-blue-500/30 flex items-center justify-center text-blue-400">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-5 pb-4 border-b border-slate-800/80">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-blue-600/10 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
             <Layers size={22} />
           </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
+          <div className="min-w-0">
+            <h1 className="text-lg sm:text-xl font-bold tracking-tight text-white">
               CATALOGUE MÉDICAMENTS & GESTION DES STOCKS
             </h1>
             <p className="text-xs text-slate-400">
-              {totalArticles} spécialités pharmaceutiques répertoriées · Coût Moyen Pondéré (PUMP) · CRUD Temps Réel
+              {totalArticles} spécialités répertoriées · Coût Moyen Pondéré (PUMP) · CRUD Temps Réel
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
           <button
+            type="button"
             onClick={handleSeed}
-            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-slate-900 border border-slate-700/80 hover:bg-slate-800 text-slate-300 rounded-lg transition-colors cursor-pointer"
+            className="flex-1 sm:flex-none justify-center min-h-[40px] flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-slate-900 border border-slate-700/80 hover:bg-slate-800 text-slate-300 rounded-lg transition-colors cursor-pointer"
             title="Charger les 12 médicaments de test complets"
           >
-            <Database size={15} className="text-emerald-400" />
-            Réinitialiser Données Pharmacie
+            <Database size={15} className="text-emerald-400 shrink-0" />
+            <span className="truncate">Réinitialiser Données</span>
           </button>
           <button
+            type="button"
             onClick={openNewProductModal}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-lg shadow-sm transition-colors cursor-pointer"
+            className="flex-1 sm:flex-none justify-center min-h-[40px] flex items-center gap-2 px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-lg shadow-sm transition-colors cursor-pointer"
           >
-            <Plus size={16} />
+            <Plus size={16} className="shrink-0" />
             Nouvel Article
           </button>
         </div>
       </div>
 
       {/* Filter and Search Bar Row */}
-      <div className="flex flex-col md:flex-row gap-3 mb-5">
-        <div className="flex-1 relative flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl px-4 py-2.5 focus-within:border-blue-500 transition-colors">
+      <div className="flex flex-col lg:flex-row gap-3 mb-5">
+        <div className="flex-1 relative flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl px-4 min-h-[44px] focus-within:border-blue-500 transition-colors">
           <Search size={18} className="text-slate-400 shrink-0 mr-3" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Recherche par désignation, référence DCI, code-barres, laboratoire..."
-            className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+            placeholder="Recherche par désignation, DCI, code-barres..."
+            className="w-full py-2.5 bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none min-w-0"
           />
           {searchTerm && (
-            <button onClick={() => setSearchTerm('')} className="text-slate-400 hover:text-white text-xs cursor-pointer">
+            <button
+              type="button"
+              onClick={() => setSearchTerm('')}
+              className="text-slate-400 hover:text-white text-xs cursor-pointer p-1"
+              aria-label="Effacer recherche"
+            >
               <X size={16} />
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 flex-wrap">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
           <select
             value={selectedCategory}
             onChange={(e) => setSelectedCategory(e.target.value)}
-            className="bg-[#0d1322] border border-slate-800/90 text-slate-200 text-xs font-medium rounded-xl px-3.5 py-2.5 focus:outline-none focus:border-blue-500 cursor-pointer"
+            className="min-h-[42px] bg-[#0d1322] border border-slate-800/90 text-slate-200 text-xs font-medium rounded-xl px-3.5 py-2 focus:outline-none focus:border-blue-500 cursor-pointer"
           >
             <option value="ALL">Toutes les catégories</option>
             {categories.map((c, i) => (
@@ -435,28 +403,32 @@ export default function Inventory() {
             ))}
           </select>
 
-          <div className="flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl p-1 text-xs font-semibold">
+          <div className="flex items-center bg-[#0d1322] border border-slate-800/90 rounded-xl p-1 text-xs font-semibold overflow-x-auto max-w-full scrollbar-none">
             <button
+              type="button"
               onClick={() => setStatusFilter('ALL')}
-              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${statusFilter === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
+              className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${statusFilter === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
             >
               Tous ({totalArticles})
             </button>
             <button
+              type="button"
               onClick={() => setStatusFilter('EN_STOCK')}
-              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${statusFilter === 'EN_STOCK' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-emerald-400'}`}
+              className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${statusFilter === 'EN_STOCK' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-emerald-400'}`}
             >
               En stock
             </button>
             <button
+              type="button"
               onClick={() => setStatusFilter('ALERTE')}
-              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${statusFilter === 'ALERTE' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-amber-400'}`}
+              className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${statusFilter === 'ALERTE' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-amber-400'}`}
             >
               Alerte ({inAlertCount})
             </button>
             <button
+              type="button"
               onClick={() => setStatusFilter('RUPTURE')}
-              className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${statusFilter === 'RUPTURE' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-rose-400'}`}
+              className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${statusFilter === 'RUPTURE' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-rose-400'}`}
             >
               Rupture ({inRuptureCount})
             </button>
@@ -464,8 +436,115 @@ export default function Inventory() {
         </div>
       </div>
 
-      {/* Main High-Density Data Table */}
-      <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
+      {/* Mobile Cards View (< md) */}
+      <div className="md:hidden space-y-2.5">
+        {filteredProducts.length === 0 ? (
+          <div className="bg-[#0c1220] rounded-xl border border-slate-800/80 p-8 text-center text-slate-500">
+            <p className="text-sm font-semibold text-slate-400 mb-1">Aucun article ne correspond à votre filtre</p>
+            <p className="text-xs">Modifiez vos termes de recherche ou réinitialisez les données.</p>
+          </div>
+        ) : (
+          filteredProducts.map((p, idx) => {
+            const stock = Number(p.stockLevel ?? 0);
+            const min = Number(p.minStock ?? 5);
+            const isRupture = stock === 0;
+            const isAlerte = stock > 0 && stock < min;
+            const salePrice = Number(p.price ?? 0);
+
+            return (
+              <div key={p.id || idx} className="bg-[#0c1220] border border-slate-800/80 rounded-xl p-3.5 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 mb-1">
+                      <span className="font-mono text-[11px] font-bold text-blue-400">
+                        {p.code || `ART${String(idx + 1).padStart(4, '0')}`}
+                      </span>
+                      {p.prescriptionRequired && (
+                        <span className="text-[10px] text-amber-400 font-medium px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/20">
+                          Ordonnance
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-semibold text-sm text-white leading-snug">{p.name}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {p.brand || 'Denk Pharma'} · {p.category || 'Générique'}
+                    </div>
+                  </div>
+                  <div className="shrink-0">
+                    {isRupture ? (
+                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 border border-rose-500/40 text-rose-400">
+                        RUPTURE
+                      </span>
+                    ) : isAlerte ? (
+                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 border border-amber-500/40 text-amber-400 tabular-nums">
+                        ALERTE ({stock})
+                      </span>
+                    ) : (
+                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 tabular-nums">
+                        STOCK: {stock}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 py-2 border-y border-slate-800/70 text-xs tabular-nums">
+                  <div>
+                    <span className="text-[10px] text-slate-500 uppercase block">Prix Vente</span>
+                    <span className="font-mono font-bold text-blue-400 text-sm">$ {salePrice.toFixed(2)}</span>
+                    <span className="text-[10px] font-mono text-slate-400 block">
+                      {(p.equivCDF || Math.round(salePrice * exchangeRate)).toLocaleString()} FC
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-slate-500 uppercase block">Stock / Seuil</span>
+                    <span className="font-mono font-bold text-white text-sm">{stock}</span>
+                    <span className="text-[10px] text-slate-400 block">Min: {min}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openPriceModal(p)}
+                    className="min-h-[38px] rounded-lg bg-slate-800/80 hover:bg-blue-600/30 text-blue-400 border border-slate-700/60 flex items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <DollarSign size={14} /> Prix
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openStockModal(p)}
+                    className="min-h-[38px] rounded-lg bg-slate-800/80 hover:bg-emerald-600/30 text-emerald-400 border border-slate-700/60 flex items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Package size={14} /> Stock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEditProductModal(p)}
+                    className="min-h-[38px] rounded-lg bg-slate-800/80 hover:bg-amber-600/30 text-amber-400 border border-slate-700/60 flex items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Edit3 size={14} /> Éditer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteProduct(p)}
+                    className="min-h-[38px] rounded-lg bg-slate-800/80 hover:bg-rose-600/30 text-rose-400 border border-slate-700/60 flex items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Trash2 size={14} /> Suppr.
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+
+        <div className="bg-[#0b101c] px-4 py-3 rounded-xl border border-slate-800 text-xs text-slate-400 flex flex-wrap justify-between gap-2 tabular-nums">
+          <span>Affichés: <strong className="text-white font-mono">{filteredProducts.length}</strong>/{totalArticles}</span>
+          <span className="font-mono text-emerald-400 font-semibold">{getEngineDisplayLabel()}</span>
+        </div>
+      </div>
+
+      {/* Main High-Density Data Table (md+) */}
+      <div className="hidden md:block bg-[#0c1220] rounded-xl border border-slate-800/80 shadow-2xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
@@ -606,7 +685,7 @@ export default function Inventory() {
             <span>Ruptures complètes : <strong className="text-rose-400 font-mono">{inRuptureCount}</strong></span>
           </div>
           <div className="font-mono text-slate-400">
-            Base Active : <span className="text-emerald-400 font-semibold">Firestore Cloud + IndexedDB</span>
+            Base Active : <span className="text-emerald-400 font-semibold">{getEngineDisplayLabel()}</span>
           </div>
         </div>
       </div>
@@ -729,14 +808,14 @@ export default function Inventory() {
 
         {(modalType === 'new_product' || modalType === 'edit_product') && (
           <div className="space-y-3 text-xs">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">Code Interne</label>
                 <input
                   type="text"
                   value={formCode}
                   onChange={(e) => setFormCode(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
               <div>
@@ -745,7 +824,7 @@ export default function Inventory() {
                   type="text"
                   value={formBarcode}
                   onChange={(e) => setFormBarcode(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
@@ -757,18 +836,18 @@ export default function Inventory() {
                 value={formName}
                 onChange={(e) => setFormName(e.target.value)}
                 placeholder="Ex: Azithromycine 500mg"
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 required
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">Catégorie Thérapeutique</label>
                 <select
                   value={formCategory}
                   onChange={(e) => setFormCategory(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 >
                   <option value="Antibiotique">Antibiotique</option>
                   <option value="Antalgique / Antipyrétique">Antalgique / Antipyrétique</option>
@@ -785,12 +864,12 @@ export default function Inventory() {
                   type="text"
                   value={formBrand}
                   onChange={(e) => setFormBrand(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">Forme & Dosage</label>
                 <input
@@ -798,7 +877,7 @@ export default function Inventory() {
                   value={formDosage}
                   onChange={(e) => setFormDosage(e.target.value)}
                   placeholder="Ex: Bte de 10 comprimés"
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 />
               </div>
               <div>
@@ -808,12 +887,12 @@ export default function Inventory() {
                   value={formUnit}
                   onChange={(e) => setFormUnit(e.target.value)}
                   placeholder="Boîte / Flacon"
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">Prix Achat PUMP ($)</label>
                 <input
@@ -822,7 +901,7 @@ export default function Inventory() {
                   min="0"
                   value={formPurchase}
                   onChange={(e) => setFormPurchase(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
               <div>
@@ -833,12 +912,12 @@ export default function Inventory() {
                   min="0"
                   value={formPrice}
                   onChange={(e) => setFormPrice(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">Stock Actuel</label>
                 <input
@@ -846,7 +925,7 @@ export default function Inventory() {
                   min="0"
                   value={formStock}
                   onChange={(e) => setFormStock(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
               <div>
@@ -856,19 +935,19 @@ export default function Inventory() {
                   min="0"
                   value={formMinStock}
                   onChange={(e) => setFormMinStock(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-300 mb-1">N° de Lot Initial</label>
                 <input
                   type="text"
                   value={formLot}
                   onChange={(e) => setFormLot(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none uppercase"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono focus:border-blue-500 focus:outline-none uppercase"
                 />
               </div>
               <div>
@@ -877,25 +956,26 @@ export default function Inventory() {
                   type="date"
                   value={formExpiry}
                   onChange={(e) => setFormExpiry(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
+                  className="w-full min-h-[40px] px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1 min-h-[36px]">
               <input
                 type="checkbox"
                 checked={formPrescription}
                 onChange={(e) => setFormPrescription(e.target.checked)}
-                className="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0"
+                className="w-4 h-4 rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0"
               />
               Ordonnance médicale obligatoire
             </label>
 
             <button
+              type="button"
               onClick={handleModalSubmit}
               disabled={!formName.trim() || isSaving}
-              className="w-full mt-2 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs transition-colors cursor-pointer flex items-center justify-center gap-2"
+              className="w-full min-h-[44px] mt-2 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs transition-colors cursor-pointer flex items-center justify-center gap-2"
             >
               {modalType === 'edit_product' ? <Check size={16} /> : <Plus size={16} />}
               {isSaving
