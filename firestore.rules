@@ -76,6 +76,67 @@ service cloud.firestore {
         allow read: if isSignedIn();
         allow create, update, delete: if isSignedIn() && isValidId(settingId);
       }
+
+      match /cash_sessions/{sessionId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(sessionId);
+      }
+
+      match /cash_expenses/{expenseId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(expenseId);
+      }
+
+      match /transfers/{transferId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(transferId);
+      }
+
+      match /inventory_counts/{countId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(countId);
+      }
+
+      match /supplier_invoices/{invoiceId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(invoiceId);
+      }
+
+      match /insurer_batches/{batchId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(batchId);
+      }
+
+      match /narcotics_logs/{logId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && isValidId(logId);
+        allow update, delete: if false;
+      }
+
+      match /clinical_rules/{ruleId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(ruleId);
+      }
+
+      match /notifications_log/{notifId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(notifId);
+      }
+
+      match /hr_shifts/{shiftId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(shiftId);
+      }
+
+      match /saas_tenants/{tenantId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(tenantId);
+      }
+
+      match /saas_licenses/{licenseId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isSignedIn() && isValidId(licenseId);
+      }
     }
 
     match /settings/{settingId} {

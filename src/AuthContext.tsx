@@ -37,6 +37,7 @@ interface AuthContextType {
   authReady: boolean;
   loading: boolean;
   loginWithGoogle: (roleKey?: string) => Promise<void>;
+  bootstrapAdmin: (password: string, displayName?: string) => Promise<void>;
   loginAsRole: (
     roleKey: string,
     customName?: string,
@@ -48,13 +49,7 @@ interface AuthContextType {
 }
 
 const LOCAL_ROLE_KEY = 'pharmaflow_active_role_v2';
-const LOCAL_SESSION_KEY = 'shekinah_local_session_v1';
-
-const DEFAULT_LOCAL_PASSWORDS: Record<string, string> = {
-  admin: 'Admin@2026',
-  'dr.mwamba': 'Pharm@2026',
-  caisse1: 'Caisse@2026',
-};
+const LEGACY_LOCAL_SESSION_KEY = 'shekinah_local_session_v1';
 
 export const defaultProfiles: Record<string, Omit<AppUserProfile, 'authMode'>> = {
   super_admin: {
@@ -110,6 +105,7 @@ const AuthContext = createContext<AuthContextType>({
   authReady: false,
   loading: false,
   loginWithGoogle: async () => {},
+  bootstrapAdmin: async () => {},
   loginAsRole: async () => {},
   switchRole: () => {},
   logout: async () => {},
@@ -130,7 +126,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           try {
             return await auth.currentUser.getIdToken();
           } catch {
-            // fall through to local token if any
+            // fall through to in-memory local token if present
           }
         }
         return localTokenRef.current;
@@ -175,34 +171,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     }
   };
 
-  const refreshBackendLocalToken = async (profile: AppUserProfile) => {
-    try {
-      const res = await fetch('/api/auth/local-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: profile.username || profile.displayName || 'admin',
-          password: '__SESSION_REFRESH__',
-          role: profile.role,
-          displayName: profile.displayName,
-          siteId: profile.siteId,
-          siteName: profile.siteName,
-          email: profile.email,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.token) {
-          localTokenRef.current = data.token;
-        }
-      }
-    } catch {
-      // Offline / SQLite mode can still work seamlessly with IndexedDB
-    }
-  };
-
   useEffect(() => {
     let mounted = true;
+    // Remove any legacy persisted local session payload so tokens live strictly in memory
+    try {
+      localStorage.removeItem(LEGACY_LOCAL_SESSION_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!mounted) return;
@@ -210,29 +186,11 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
 
       if (user) {
         localTokenRef.current = null;
-        localStorage.removeItem(LOCAL_SESSION_KEY);
         const savedRole = localStorage.getItem(LOCAL_ROLE_KEY) || 'super_admin';
         const profile = buildGoogleProfile(user, savedRole);
         setCurrentUser(profile);
         setAuthReady(true);
         return;
-      }
-
-      // No Firebase user: check for restored local workstation session
-      try {
-        const rawLocal = localStorage.getItem(LOCAL_SESSION_KEY);
-        if (rawLocal) {
-          const parsed = JSON.parse(rawLocal) as AppUserProfile;
-          if (parsed?.uid) {
-            await refreshBackendLocalToken(parsed);
-            if (!mounted) return;
-            setCurrentUser({ ...parsed, authMode: 'local' });
-            setAuthReady(true);
-            return;
-          }
-        }
-      } catch {
-        localStorage.removeItem(LOCAL_SESSION_KEY);
       }
 
       if (mounted) {
@@ -254,11 +212,51 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       provider.setCustomParameters({ prompt: 'select_account' });
       const cred = await signInWithPopup(auth, provider);
       localTokenRef.current = null;
-      localStorage.removeItem(LOCAL_SESSION_KEY);
       localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
       const profile = buildGoogleProfile(cred.user, roleKey);
       setCurrentUser(profile);
       await syncUserDoc(profile);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const bootstrapAdmin = async (password: string, displayName?: string) => {
+    setLoading(true);
+    try {
+      const cleanPass = (password || '').trim();
+      if (cleanPass.length < 6) {
+        throw new Error('Le mot de passe administrateur doit contenir au moins 6 caractères.');
+      }
+
+      const res = await fetch('/api/auth/bootstrap-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          password: cleanPass,
+          displayName: displayName || defaultProfiles.super_admin.displayName,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        throw new Error(data?.error || "Impossible d'initialiser le compte administrateur.");
+      }
+
+      localTokenRef.current = data.token;
+      const base = defaultProfiles.super_admin;
+      const resolvedProfile: AppUserProfile = {
+        ...base,
+        uid: data.user?.uid || 'LOCAL-admin-super_admin',
+        email: data.user?.email || base.email,
+        displayName: data.user?.displayName || base.displayName,
+        username: 'admin',
+        siteId: data.user?.siteId || base.siteId,
+        siteName: data.user?.siteName || base.siteName,
+        authMode: 'local',
+      };
+
+      localStorage.setItem(LOCAL_ROLE_KEY, 'super_admin');
+      setCurrentUser(resolvedProfile);
     } finally {
       setLoading(false);
     }
@@ -280,60 +278,40 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         throw new Error('Identifiant ou mot de passe invalide.');
       }
 
-      let resolvedProfile: AppUserProfile;
-
-      try {
-        const res = await fetch('/api/auth/local-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: cleanUser,
-            password: cleanPass,
-            role: roleKey,
-            displayName: customName || base.displayName,
-            siteId: base.siteId,
-            siteName: base.siteName,
-            email: base.email,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.error || 'Identifiant ou mot de passe incorrect.');
-        }
-        localTokenRef.current = data.token;
-        resolvedProfile = {
-          ...base,
-          uid: data.user?.uid || `LOCAL-${cleanUser.toLowerCase()}-${roleKey}`,
-          email: data.user?.email || base.email,
-          displayName: data.user?.displayName || customName || base.displayName,
+      const res = await fetch('/api/auth/local-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           username: cleanUser,
-          siteId: data.user?.siteId || base.siteId,
-          siteName: data.user?.siteName || base.siteName,
-          authMode: 'local',
-        };
-      } catch (err: any) {
-        // Distinguish credential validation errors from pure network offline fallback
-        const isNetworkError =
-          err instanceof TypeError || String(err?.message || '').includes('Failed to fetch');
-        if (!isNetworkError) {
-          throw err;
-        }
-        const expected = DEFAULT_LOCAL_PASSWORDS[cleanUser.toLowerCase()];
-        if (expected && cleanPass !== expected) {
-          throw new Error(`Mot de passe incorrect pour "${cleanUser}".`);
-        }
-        localTokenRef.current = null;
-        resolvedProfile = {
-          ...base,
-          uid: `LOCAL-${cleanUser.toLowerCase()}-${roleKey}`,
-          displayName: customName || base.displayName,
-          username: cleanUser,
-          authMode: 'local',
-        };
+          password: cleanPass,
+          role: roleKey,
+          displayName: customName || undefined,
+          siteId: base.siteId,
+          siteName: base.siteName,
+          email: base.email,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        throw new Error(data?.error || 'Identifiant ou mot de passe incorrect.');
       }
 
-      localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
-      localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(resolvedProfile));
+      localTokenRef.current = data.token;
+      const resolvedRoleKey =
+        data.user?.role && defaultProfiles[data.user.role] ? data.user.role : roleKey;
+      const roleBase = defaultProfiles[resolvedRoleKey] || base;
+      const resolvedProfile: AppUserProfile = {
+        ...roleBase,
+        uid: data.user?.uid || `LOCAL-${cleanUser.toLowerCase()}-${resolvedRoleKey}`,
+        email: data.user?.email || roleBase.email,
+        displayName: data.user?.displayName || customName || roleBase.displayName,
+        username: cleanUser,
+        siteId: data.user?.siteId || roleBase.siteId,
+        siteName: data.user?.siteName || roleBase.siteName,
+        authMode: 'local',
+      };
+
+      localStorage.setItem(LOCAL_ROLE_KEY, resolvedRoleKey);
       setCurrentUser(resolvedProfile);
     } finally {
       setLoading(false);
@@ -351,7 +329,8 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       return;
     }
 
-    if (currentUser) {
+    if (currentUser && localTokenRef.current) {
+      const existingToken = localTokenRef.current;
       const nextProfile: AppUserProfile = {
         ...currentUser,
         role: base.role,
@@ -360,15 +339,31 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         siteName: base.siteName,
         authMode: 'local',
       };
-      localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(nextProfile));
       setCurrentUser(nextProfile);
-      refreshBackendLocalToken(nextProfile);
+
+      fetch('/api/auth/switch-role', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${existingToken}`,
+        },
+        body: JSON.stringify({ role: roleKey }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data?.token) {
+            localTokenRef.current = data.token;
+          }
+        })
+        .catch(() => {
+          // ignore network hiccup on role switch
+        });
     }
   };
 
   const logout = async () => {
     localStorage.removeItem(LOCAL_ROLE_KEY);
-    localStorage.removeItem(LOCAL_SESSION_KEY);
+    localStorage.removeItem(LEGACY_LOCAL_SESSION_KEY);
     localTokenRef.current = null;
     setCurrentUser(null);
     try {
@@ -388,6 +383,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         authReady,
         loading,
         loginWithGoogle,
+        bootstrapAdmin,
         loginAsRole,
         switchRole,
         logout,

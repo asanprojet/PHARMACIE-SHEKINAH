@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 export interface AuthUserPayload {
   uid: string;
@@ -15,11 +14,13 @@ export interface AuthRequest extends Request {
   user?: AuthUserPayload;
 }
 
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+
 const getSigningSecret = (): string => {
   return (
     process.env.LOCAL_AUTH_SECRET ||
     process.env.SQL_PASSWORD ||
-    `${firebaseConfig.projectId}:${firebaseConfig.apiKey}`
+    EPHEMERAL_FALLBACK_SECRET
   );
 };
 
@@ -30,7 +31,7 @@ export const signLocalSessionToken = (user: AuthUserPayload): string => {
     name: user.name,
     role: user.role || 'super_admin',
     authMode: 'local' as const,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
+    exp: Date.now() + 12 * 60 * 60 * 1000,
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
@@ -48,17 +49,21 @@ export const verifyLocalSessionToken = (token: string): AuthUserPayload | null =
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return null;
   }
-  const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-  if (!parsed?.uid || (typeof parsed.exp === 'number' && parsed.exp < Date.now())) {
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed?.uid || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    return {
+      uid: String(parsed.uid),
+      email: parsed.email ? String(parsed.email) : undefined,
+      name: parsed.name ? String(parsed.name) : undefined,
+      role: parsed.role ? String(parsed.role) : 'super_admin',
+      authMode: 'local',
+    };
+  } catch {
     return null;
   }
-  return {
-    uid: parsed.uid,
-    email: parsed.email,
-    name: parsed.name,
-    role: parsed.role,
-    authMode: 'local',
-  };
 };
 
 export const requireAuth = async (
@@ -76,7 +81,7 @@ export const requireAuth = async (
   if (token.startsWith('local.')) {
     const localUser = verifyLocalSessionToken(token);
     if (!localUser) {
-      return res.status(401).json({ error: 'Unauthorized: Invalid local session token' });
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired local session token' });
     }
     req.user = localUser;
     return next();

@@ -19,6 +19,8 @@ import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { useTheme } from './ThemeContext';
 import { formatReadableError } from './firestoreUtils';
+import ReportExportMenu from './components/ReportExportMenu';
+import { buildDashboardExecutiveReport } from './lib/reportExport';
 
 const PIE_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#64748b'];
 
@@ -131,6 +133,15 @@ export default function Dashboard() {
           <span className="px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-lg font-semibold flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-400"></span> Données Synchro en direct
           </span>
+          <ReportExportMenu
+            label="Rapport Exécutif"
+            buildReport={() =>
+              buildDashboardExecutiveReport(products, sales, {
+                operator: currentUser?.displayName || currentUser?.email || 'Direction',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+              })
+            }
+          />
         </div>
       </div>
 

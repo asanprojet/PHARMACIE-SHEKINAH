@@ -20,8 +20,25 @@ import {
   Sun,
   Moon,
   Check,
+  Printer,
+  Blocks,
+  Lock,
+  Wallet,
+  ClipboardCheck,
+  ArrowRightLeft,
+  Building2,
+  ShieldAlert,
+  BellRing,
+  CalendarClock,
+  KeyRound,
+  PanelLeft,
+  PanelTop,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { subscribeCollection, subscribeErpSettingsDoc } from './lib/erpDb';
+import { MODULES_CATALOG, TAB_TO_MODULE_ID } from './lib/modulesCatalog';
+import ModuleLockedGate from './components/ModuleLockedGate';
 
 import Sales from './Sales';
 
@@ -32,36 +49,65 @@ const ExpiryManagement = lazy(() => import('./ExpiryManagement'));
 const AuditTrail = lazy(() => import('./AuditTrail'));
 const InvoicesAndCredits = lazy(() => import('./InvoicesAndCredits'));
 const PatientsAndPrescriptions = lazy(() => import('./PatientsAndPrescriptions'));
+const ReportsCenter = lazy(() => import('./ReportsCenter'));
 const Settings = lazy(() => import('./Settings'));
+const ModulesAndSubscriptions = lazy(() => import('./ModulesAndSubscriptions'));
+const CashRegisterTreasury = lazy(() => import('./CashRegisterTreasury'));
+const PhysicalInventory = lazy(() => import('./PhysicalInventory'));
+const InterSiteTransfers = lazy(() => import('./InterSiteTransfers'));
+const PayablesAndInsurerBilling = lazy(() => import('./PayablesAndInsurerBilling'));
+const NarcoticsAndSafety = lazy(() => import('./NarcoticsAndSafety'));
+const NotificationsAndReminders = lazy(() => import('./NotificationsAndReminders'));
+const HrAndCommissions = lazy(() => import('./HrAndCommissions'));
+const SaasBackoffice = lazy(() => import('./SaasBackoffice'));
 
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { useTheme, THEME_OPTIONS } from './ThemeContext';
+import { useModules } from './ModuleContext';
 import { useNavigate } from 'react-router-dom';
 import { formatReadableError } from './firestoreUtils';
 
 type TabId =
   | 'sales'
+  | 'cash_register'
   | 'inventory'
+  | 'physical_inventory'
+  | 'transfers'
   | 'purchases'
   | 'invoices'
   | 'credits'
+  | 'payables'
   | 'patients'
+  | 'narcotics'
+  | 'notifications'
   | 'dashboard'
   | 'expiry'
   | 'audit'
+  | 'reports'
+  | 'hr'
+  | 'saas_admin'
+  | 'modules'
   | 'settings';
 
 export default function ProfessionalLayout() {
   const { authReady, firebaseUser, currentUser, logout, switchRole } = useAuth();
   const { showToast } = useToast();
-  const { theme, setTheme, themeMeta, isLight } = useTheme();
+  const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout, toggleMenuLayout } = useTheme();
+  const { isTabUnlocked, activeModuleCount, trialModuleCount } = useModules();
   const navigate = useNavigate();
   const siteId = currentUser?.siteId || 'site1';
 
   const [activeTab, setActiveTab] = useState<TabId>('sales');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('shekinah_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [exchangeRate, setExchangeRate] = useState(2230);
   const [companyName, setCompanyName] = useState('SHEKINAH PHARMA');
@@ -153,7 +199,8 @@ export default function ProfessionalLayout() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F2') { e.preventDefault(); setActiveTab('sales'); }
+      if (e.key === 'F1') { e.preventDefault(); setActiveTab('modules'); }
+      else if (e.key === 'F2') { e.preventDefault(); setActiveTab('sales'); }
       else if (e.key === 'F3') { e.preventDefault(); setActiveTab('inventory'); }
       else if (e.key === 'F4') { e.preventDefault(); setActiveTab('purchases'); }
       else if (e.key === 'F5') { e.preventDefault(); setActiveTab('invoices'); }
@@ -163,6 +210,7 @@ export default function ProfessionalLayout() {
       else if (e.key === 'F9') { e.preventDefault(); setActiveTab('expiry'); }
       else if (e.key === 'F10') { e.preventDefault(); setActiveTab('audit'); }
       else if (e.key === 'F11') { e.preventDefault(); setActiveTab('settings'); }
+      else if (e.key === 'F12') { e.preventDefault(); setActiveTab('reports'); }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -177,14 +225,30 @@ export default function ProfessionalLayout() {
     badge?: number;
   }> = [
     { id: 'sales', label: 'Caisse Rapide', shortLabel: 'Caisse', shortcut: 'F2', icon: ShoppingCart },
+    { id: 'cash_register', label: 'Clôture & Trésorerie', shortLabel: 'Rapport Z', shortcut: 'C1', icon: Wallet },
     { id: 'inventory', label: 'Stock & Articles', shortLabel: 'Stock', shortcut: 'F3', icon: Package, badge: alertCount },
+    { id: 'physical_inventory', label: 'Inventaire Physique', shortLabel: 'Inventaire', shortcut: 'I1', icon: ClipboardCheck },
+    { id: 'transfers', label: 'Transferts Multi-Sites', shortLabel: 'Transferts', shortcut: 'T1', icon: ArrowRightLeft },
     { id: 'purchases', label: 'Achats (PUMP)', shortLabel: 'Achats', shortcut: 'F4', icon: ShoppingBag },
     { id: 'invoices', label: 'Factures Ventes', shortLabel: 'Factures', shortcut: 'F5', icon: FileText },
     { id: 'credits', label: 'Crédits Clients', shortLabel: 'Crédits', shortcut: 'F6', icon: CreditCard },
+    { id: 'payables', label: 'Dettes & Assureurs', shortLabel: 'Dettes', shortcut: 'P1', icon: Building2 },
     { id: 'patients', label: 'Patients & Ordonnances', shortLabel: 'Patients', shortcut: 'F7', icon: Layers },
+    { id: 'narcotics', label: 'Stupéfiants & Sécurité', shortLabel: 'Stupéfiants', shortcut: 'N1', icon: ShieldAlert },
+    { id: 'notifications', label: 'Alertes & Relances', shortLabel: 'Relances', shortcut: 'W1', icon: BellRing },
     { id: 'dashboard', label: 'Tableau de Bord', shortLabel: 'Stats', shortcut: 'F8', icon: BarChart3 },
     { id: 'expiry', label: 'Péremptions (Lots)', shortLabel: 'Lots', shortcut: 'F9', icon: Clock },
     { id: 'audit', label: 'Traçabilité (Audit)', shortLabel: 'Audit', shortcut: 'F10', icon: ShieldCheck },
+    { id: 'reports', label: 'Rapports & Imports Excel', shortLabel: 'Rapports', shortcut: 'F12', icon: Printer },
+    { id: 'hr', label: 'RH, Gardes & Primes', shortLabel: 'RH', shortcut: 'R1', icon: CalendarClock },
+    { id: 'saas_admin', label: 'Back-Office SaaS', shortLabel: 'Licences', shortcut: 'S1', icon: KeyRound },
+    {
+      id: 'modules',
+      label: `Modules & Abos (${activeModuleCount + trialModuleCount}/${MODULES_CATALOG.length})`,
+      shortLabel: 'Modules',
+      shortcut: 'F1',
+      icon: Blocks,
+    },
     { id: 'settings', label: 'Paramètres ERP', shortLabel: 'Réglages', shortcut: 'F11', icon: SettingsIcon },
   ];
 
@@ -286,8 +350,43 @@ export default function ProfessionalLayout() {
           </div>
         </div>
 
-        {/* Right: Color Mode Picker, User Pill & Logout */}
+        {/* Right: Menu Orientation, Color Mode Picker, User Pill & Logout */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {/* Bascule Menu Horizontal / Vertical (Tablettes & PC) */}
+          <button
+            type="button"
+            onClick={() => {
+              const next = menuLayout === 'horizontal' ? 'vertical' : 'horizontal';
+              toggleMenuLayout();
+              showToast(
+                next === 'vertical'
+                  ? 'Menu vertical (barre latérale gauche) activé.'
+                  : 'Menu horizontal (barre supérieure) activé.',
+                'info'
+              );
+            }}
+            aria-label={
+              menuLayout === 'horizontal'
+                ? 'Passer au menu vertical'
+                : 'Passer au menu horizontal'
+            }
+            title={
+              menuLayout === 'horizontal'
+                ? 'Menu actuel : Horizontal · Cliquer pour Menu Vertical'
+                : 'Menu actuel : Vertical · Cliquer pour Menu Horizontal'
+            }
+            className="hidden md:flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] sm:min-h-0 px-2.5 py-2 bg-[#0e1627] hover:bg-slate-800 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 transition-all cursor-pointer whitespace-nowrap"
+          >
+            {menuLayout === 'horizontal' ? (
+              <PanelLeft size={15} className="text-blue-400 shrink-0" />
+            ) : (
+              <PanelTop size={15} className="text-emerald-400 shrink-0" />
+            )}
+            <span className="hidden xl:inline">
+              {menuLayout === 'horizontal' ? 'Horizontal' : 'Vertical'}
+            </span>
+          </button>
+
           {/* Sélecteur de Mode Couleur Rapide */}
           <div className="relative">
             <button
@@ -410,48 +509,61 @@ export default function ProfessionalLayout() {
         </div>
       </header>
 
-      {/* 2. DESKTOP / TABLET HORIZONTAL NAVIGATION BAR (md+) */}
-      <nav className="hidden md:flex h-[50px] bg-[#0c1220] border-b border-slate-800/90 px-4 lg:px-6 items-center gap-1.5 overflow-x-auto shrink-0 z-20 scrollbar-none">
-        {navItems.map((item) => {
-          const isActive = activeTab === item.id;
-          const Icon = item.icon;
+      {/* 2. DESKTOP / TABLET HORIZONTAL NAVIGATION BAR (md+, si mode horizontal actif) */}
+      {menuLayout === 'horizontal' && (
+        <nav
+          aria-label="Navigation horizontale"
+          className="hidden md:flex h-[50px] bg-[#0c1220] border-b border-slate-800/90 px-4 lg:px-6 items-center gap-1.5 overflow-x-auto shrink-0 z-20 scrollbar-none"
+        >
+          {navItems.map((item) => {
+            const isActive = activeTab === item.id;
+            const Icon = item.icon;
+            const locked = !isTabUnlocked(item.id);
 
-          return (
-            <button
-              key={item.id}
-              onClick={() => selectTab(item.id)}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
-                isActive
-                  ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
-              }`}
-            >
-              <Icon size={15} className={isActive ? 'text-white' : 'text-slate-400'} />
-              <span>{item.label}</span>
+            return (
+              <button
+                key={item.id}
+                onClick={() => selectTab(item.id)}
+                title={locked ? 'Module non souscrit ou expiré — cliquez pour activer' : item.label}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
+                    : locked
+                    ? 'text-slate-400 hover:text-amber-300 hover:bg-slate-800/50'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                }`}
+              >
+                <Icon size={15} className={isActive ? 'text-white' : locked ? 'text-slate-500' : 'text-slate-400'} />
+                <span>{item.label}</span>
 
-              {item.badge !== undefined && item.badge > 0 && (
-                <span
-                  className={`text-[10px] font-extrabold px-1.5 py-0.2 rounded-full tabular-nums ${
-                    isActive ? 'bg-rose-500 text-white' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                  }`}
-                >
-                  {item.badge}
-                </span>
-              )}
+                {locked && (
+                  <Lock size={12} className={isActive ? 'text-amber-200' : 'text-amber-400'} />
+                )}
 
-              {item.shortcut && (
-                <span
-                  className={`hidden xl:inline-block text-[9px] font-mono px-1 py-0.2 rounded font-normal ml-0.5 ${
-                    isActive ? 'bg-blue-700 text-blue-100' : 'bg-slate-800 text-slate-400'
-                  }`}
-                >
-                  {item.shortcut}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+                {!locked && item.badge !== undefined && item.badge > 0 && (
+                  <span
+                    className={`text-[10px] font-extrabold px-1.5 py-0.2 rounded-full tabular-nums ${
+                      isActive ? 'bg-rose-500 text-white' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+
+                {item.shortcut && (
+                  <span
+                    className={`hidden xl:inline-block text-[9px] font-mono px-1 py-0.2 rounded font-normal ml-0.5 ${
+                      isActive ? 'bg-blue-700 text-blue-100' : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {item.shortcut}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {/* 3. MOBILE SLIDE-OVER NAVIGATION DRAWER (< md) */}
       {mobileMenuOpen && (
@@ -564,11 +676,50 @@ export default function ProfessionalLayout() {
                 </div>
               </div>
 
-              {/* All 10 ERP Modules */}
+              {/* Disposition Menu (pour écran tablette/PC) */}
+              <div className="p-3 rounded-xl bg-[#0c1222] border border-slate-800 space-y-2 text-xs">
+                <div className="font-bold text-white flex items-center justify-between">
+                  <span>Disposition Menu (PC / Tablette)</span>
+                  <span className="text-[10px] font-mono text-blue-400 uppercase">{menuLayout}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuLayout('horizontal');
+                      showToast('Disposition Menu Horizontal enregistrée.', 'info');
+                    }}
+                    className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      menuLayout === 'horizontal'
+                        ? 'bg-blue-600 border-blue-500 text-white'
+                        : 'bg-[#080d1a] border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <PanelTop size={13} /> Horizontal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuLayout('vertical');
+                      showToast('Disposition Menu Vertical enregistrée.', 'info');
+                    }}
+                    className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      menuLayout === 'vertical'
+                        ? 'bg-blue-600 border-blue-500 text-white'
+                        : 'bg-[#080d1a] border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <PanelLeft size={13} /> Vertical
+                  </button>
+                </div>
+              </div>
+
+              {/* All ERP Modules */}
               <div className="space-y-1">
                 {navItems.map((item) => {
                   const isActive = activeTab === item.id;
                   const Icon = item.icon;
+                  const locked = !isTabUnlocked(item.id);
                   return (
                     <button
                       key={item.id}
@@ -583,11 +734,13 @@ export default function ProfessionalLayout() {
                         <Icon size={17} className={isActive ? 'text-white' : 'text-slate-400'} />
                         <span>{item.label}</span>
                       </span>
-                      {item.badge !== undefined && item.badge > 0 && (
+                      {locked ? (
+                        <Lock size={14} className={isActive ? 'text-amber-200' : 'text-amber-400'} />
+                      ) : item.badge !== undefined && item.badge > 0 ? (
                         <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-rose-500 text-white tabular-nums">
                           {item.badge}
                         </span>
-                      )}
+                      ) : null}
                     </button>
                   );
                 })}
@@ -605,8 +758,140 @@ export default function ProfessionalLayout() {
         </div>
       )}
 
-      {/* 4. ACTIVE VIEWPORT */}
-      <main className="flex-1 min-h-0 overflow-y-auto bg-[#070b14] relative">
+      {/* 4. DESKTOP BODY WRAPPER (Sidebar Verticale Optionnelle + Active Viewport) */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {menuLayout === 'vertical' && (
+          <aside
+            aria-label="Navigation verticale"
+            className={`hidden md:flex flex-col bg-[#0c1220] border-r border-slate-800/90 shrink-0 transition-all duration-200 z-20 ${
+              sidebarCollapsed ? 'w-[70px]' : 'w-64'
+            }`}
+          >
+            <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-800/80 shrink-0">
+              {!sidebarCollapsed && (
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 truncate">
+                  Modules ERP ({navItems.length})
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !sidebarCollapsed;
+                  setSidebarCollapsed(next);
+                  try {
+                    localStorage.setItem('shekinah_sidebar_collapsed', String(next));
+                  } catch {
+                    // ignore
+                  }
+                }}
+                title={sidebarCollapsed ? 'Déplier le menu vertical' : 'Réduire en icônes'}
+                aria-label={sidebarCollapsed ? 'Déplier le menu vertical' : 'Réduire en icônes'}
+                className={`min-w-[32px] min-h-[32px] rounded-lg bg-[#080d1a] border border-slate-800 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer ${
+                  sidebarCollapsed ? 'mx-auto' : ''
+                }`}
+              >
+                {sidebarCollapsed ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+              </button>
+            </div>
+
+            <nav className="flex-1 overflow-y-auto p-2 space-y-1">
+              {navItems.map((item) => {
+                const isActive = activeTab === item.id;
+                const Icon = item.icon;
+                const locked = !isTabUnlocked(item.id);
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectTab(item.id)}
+                    title={
+                      locked
+                        ? `${item.label} (Verrouillé — cliquez pour activer)`
+                        : `${item.label}${item.shortcut ? ` (${item.shortcut})` : ''}`
+                    }
+                    className={`relative w-full min-h-[40px] flex items-center ${
+                      sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3'
+                    } py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      isActive
+                        ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
+                        : locked
+                        ? 'text-slate-400 hover:text-amber-300 hover:bg-slate-800/50'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon
+                        size={16}
+                        className={`shrink-0 ${
+                          isActive ? 'text-white' : locked ? 'text-slate-500' : 'text-slate-400'
+                        }`}
+                      />
+                      {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                    </span>
+
+                    {!sidebarCollapsed && (
+                      <span className="flex items-center gap-1 shrink-0 ml-1.5">
+                        {locked ? (
+                          <Lock size={12} className={isActive ? 'text-amber-200' : 'text-amber-400'} />
+                        ) : (
+                          item.badge !== undefined &&
+                          item.badge > 0 && (
+                            <span
+                              className={`text-[10px] font-extrabold px-1.5 py-0.2 rounded-full tabular-nums ${
+                                isActive
+                                  ? 'bg-rose-500 text-white'
+                                  : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                              }`}
+                            >
+                              {item.badge}
+                            </span>
+                          )
+                        )}
+                        {item.shortcut && (
+                          <span
+                            className={`text-[9px] font-mono px-1 rounded font-normal ${
+                              isActive ? 'bg-blue-700 text-blue-100' : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {item.shortcut}
+                          </span>
+                        )}
+                      </span>
+                    )}
+
+                    {sidebarCollapsed && !locked && item.badge !== undefined && item.badge > 0 && (
+                      <span className="absolute top-1 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
+                    )}
+                    {sidebarCollapsed && locked && (
+                      <Lock size={10} className="absolute bottom-1 right-1.5 text-amber-400" />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="p-2 border-t border-slate-800/80 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuLayout('horizontal');
+                  showToast('Menu horizontal (barre supérieure) activé.', 'info');
+                }}
+                title="Passer au Menu Horizontal"
+                className={`w-full min-h-[36px] flex items-center ${
+                  sidebarCollapsed ? 'justify-center px-2' : 'justify-center gap-2 px-3'
+                } py-1.5 rounded-xl bg-[#080d1a] hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-slate-300 cursor-pointer`}
+              >
+                <PanelTop size={14} className="text-emerald-400 shrink-0" />
+                {!sidebarCollapsed && <span>Passer en Menu Horizontal</span>}
+              </button>
+            </div>
+          </aside>
+        )}
+
+        {/* ACTIVE VIEWPORT */}
+        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto bg-[#070b14] relative">
         <Suspense
           fallback={
             <div className="flex items-center justify-center h-64 text-xs text-slate-400 gap-2.5">
@@ -615,19 +900,51 @@ export default function ProfessionalLayout() {
             </div>
           }
         >
-          {activeTab === 'sales' && <Sales />}
-          {activeTab === 'inventory' && <Inventory />}
-          {activeTab === 'dashboard' && <Dashboard />}
-          {activeTab === 'purchases' && <Procurement />}
-          {(activeTab === 'invoices' || activeTab === 'credits') && (
-            <InvoicesAndCredits initialTab={activeTab === 'credits' ? 'credits' : 'invoices'} />
-          )}
-          {activeTab === 'patients' && <PatientsAndPrescriptions />}
-          {activeTab === 'expiry' && <ExpiryManagement />}
-          {activeTab === 'audit' && <AuditTrail />}
-          {activeTab === 'settings' && <Settings />}
+          {(() => {
+            const moduleId = TAB_TO_MODULE_ID[activeTab];
+            if (moduleId && !isTabUnlocked(activeTab)) {
+              return (
+                <ModuleLockedGate
+                  moduleId={moduleId}
+                  exchangeRate={exchangeRate}
+                  onGoToModules={() => setActiveTab('modules')}
+                />
+              );
+            }
+
+            if (activeTab === 'sales') return <Sales />;
+            if (activeTab === 'cash_register') return <CashRegisterTreasury />;
+            if (activeTab === 'inventory') return <Inventory />;
+            if (activeTab === 'physical_inventory') return <PhysicalInventory />;
+            if (activeTab === 'transfers') return <InterSiteTransfers />;
+            if (activeTab === 'dashboard') return <Dashboard />;
+            if (activeTab === 'purchases') return <Procurement />;
+            if (activeTab === 'invoices' || activeTab === 'credits') {
+              return <InvoicesAndCredits initialTab={activeTab === 'credits' ? 'credits' : 'invoices'} />;
+            }
+            if (activeTab === 'payables') return <PayablesAndInsurerBilling />;
+            if (activeTab === 'patients') return <PatientsAndPrescriptions />;
+            if (activeTab === 'narcotics') return <NarcoticsAndSafety />;
+            if (activeTab === 'notifications') return <NotificationsAndReminders />;
+            if (activeTab === 'expiry') return <ExpiryManagement />;
+            if (activeTab === 'audit') return <AuditTrail />;
+            if (activeTab === 'reports') return <ReportsCenter />;
+            if (activeTab === 'hr') return <HrAndCommissions />;
+            if (activeTab === 'saas_admin') return <SaasBackoffice />;
+            if (activeTab === 'modules') {
+              return (
+                <ModulesAndSubscriptions
+                  exchangeRate={exchangeRate}
+                  onNavigateTab={(tab) => setActiveTab(tab as TabId)}
+                />
+              );
+            }
+            if (activeTab === 'settings') return <Settings />;
+            return null;
+          })()}
         </Suspense>
-      </main>
+        </main>
+      </div>
 
       {/* 5. MOBILE BOTTOM THUMB-ZONE TAB BAR (< md) */}
       <nav
@@ -643,20 +960,28 @@ export default function ProfessionalLayout() {
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
+            const locked = !isTabUnlocked(tab.id);
             return (
               <button
                 key={tab.id}
                 onClick={() => selectTab(tab.id)}
                 className={`relative flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold transition-colors cursor-pointer ${
-                  isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                  isActive ? 'text-blue-400' : locked ? 'text-slate-500' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Icon size={19} />
                 <span className="truncate max-w-[60px]">{tab.label}</span>
-                {tab.badge !== undefined && tab.badge > 0 && (
-                  <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
-                    {tab.badge > 99 ? '99+' : tab.badge}
+                {locked ? (
+                  <span className="absolute top-1.5 right-3 text-amber-400">
+                    <Lock size={11} />
                   </span>
+                ) : (
+                  tab.badge !== undefined &&
+                  tab.badge > 0 && (
+                    <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                      {tab.badge > 99 ? '99+' : tab.badge}
+                    </span>
+                  )
                 )}
               </button>
             );
@@ -665,7 +990,7 @@ export default function ProfessionalLayout() {
             type="button"
             onClick={() => setMobileMenuOpen(true)}
             className={`flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold transition-colors cursor-pointer ${
-              ['purchases', 'credits', 'patients', 'expiry', 'audit', 'settings'].includes(activeTab)
+              !['sales', 'inventory', 'invoices', 'dashboard'].includes(activeTab)
                 ? 'text-blue-400'
                 : 'text-slate-400 hover:text-slate-200'
             }`}

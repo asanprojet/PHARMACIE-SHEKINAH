@@ -20,6 +20,9 @@ import {
   subscribeCollection,
   updateErpDoc,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import { buildPatientsReport, buildPrescriptionsReport } from './lib/reportExport';
+import ExcelImportButton from './components/ExcelImportButton';
 
 interface PatientRecord {
   id: string;
@@ -391,6 +394,24 @@ export default function PatientsAndPrescriptions() {
               <FileCheck size={15} /> Enregistrer Ordonnance
             </button>
           )}
+
+          <ExcelImportButton
+            entityType={activeSubTab === 'patients' ? 'patients' : 'prescriptions'}
+            availableEntities={['patients', 'prescriptions']}
+            label="Importer Excel"
+          />
+          <ReportExportMenu
+            label={activeSubTab === 'patients' ? 'Exporter Patients' : 'Exporter Ordonnances'}
+            buildReport={() => {
+              const ctx = {
+                operator: currentUser?.displayName || currentUser?.email || 'Pharmacien',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+              };
+              return activeSubTab === 'patients'
+                ? buildPatientsReport(filteredPatients, ctx)
+                : buildPrescriptionsReport(filteredRx, ctx);
+            }}
+          />
         </div>
       </div>
 

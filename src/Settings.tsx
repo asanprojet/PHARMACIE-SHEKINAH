@@ -32,21 +32,26 @@ import {
   Palette,
   Sun,
   Moon,
+  PanelLeft,
+  PanelTop,
 } from 'lucide-react';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { useTheme, THEME_OPTIONS } from './ThemeContext';
 import { OperationType, handleFirestoreError, formatReadableError } from './firestoreUtils';
 import { getBackendAuthToken } from './lib/erpDb';
+import { downloadAllExcelTemplatesWorkbook, IMPORT_ENTITY_ORDER } from './lib/excelImport';
+import ExcelImportModal from './components/ExcelImportModal';
 
 export default function Settings() {
   const { authReady, firebaseUser, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
-  const { theme, setTheme, themeMeta, isLight } = useTheme();
+  const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout } = useTheme();
   const [activeSection, setActiveSection] = useState<'general' | 'sites' | 'currency' | 'printer' | 'users' | 'pharma' | 'database' | 'backup' | 'appearance'>('general');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [dbTestResult, setDbTestResult] = useState<{ status: 'idle' | 'testing' | 'success' | 'error'; message: string; latency?: number }>({ status: 'idle', message: '' });
   const [migrationStatus, setMigrationStatus] = useState<'idle' | 'migrating' | 'done'>('idle');
+  const [settingsImportModalOpen, setSettingsImportModalOpen] = useState(false);
 
   const [syncTriggerLoading, setSyncTriggerLoading] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
@@ -321,6 +326,17 @@ export default function Settings() {
   const persistFullConfig = async (overrides?: { sites?: typeof sitesList; users?: typeof usersList }) => {
     const nextSites = overrides?.sites ?? sitesList;
     const nextUsers = overrides?.users ?? usersList;
+    let existingSubscriptions: any = undefined;
+    try {
+      const savedLocal = localStorage.getItem('pharmaflow_erp_settings');
+      if (savedLocal) {
+        const parsed = JSON.parse(savedLocal);
+        if (parsed?.subscriptions) existingSubscriptions = parsed.subscriptions;
+      }
+    } catch {
+      // ignore
+    }
+
     const fullConfig = {
       general: generalConfig,
       sites: nextSites,
@@ -334,7 +350,9 @@ export default function Settings() {
       },
       appearance: {
         themeMode: theme,
+        menuLayout,
       },
+      ...(existingSubscriptions ? { subscriptions: existingSubscriptions } : {}),
       updatedAt: new Date().toISOString(),
       updatedBy: currentUser?.displayName || 'Architecte Système',
     };
@@ -695,34 +713,53 @@ export default function Settings() {
       return;
     }
 
+    const cleanUsername = newUserData.username.trim().toLowerCase();
+    const cleanPin = newUserData.pin.trim();
+    if (cleanPin && cleanPin.length < 4) {
+      showToast('Le code / mot de passe collaborateur doit contenir au moins 4 caractères.', 'error');
+      return;
+    }
+
     let updatedUsers: typeof usersList;
     if (editingUserId) {
       updatedUsers = usersList.map((u) =>
         u.id === editingUserId
           ? {
               ...u,
-              username: newUserData.username.trim().toLowerCase(),
+              username: cleanUsername,
               fullName: newUserData.fullName.trim(),
               role: newUserData.role,
               site: newUserData.site,
-              pin: newUserData.pin ? newUserData.pin : u.pin,
+              pin: '****',
             }
           : u
       );
     } else {
       const newUser = {
         id: `usr-${Date.now()}`,
-        username: newUserData.username.trim().toLowerCase(),
+        username: cleanUsername,
         fullName: newUserData.fullName.trim(),
         role: newUserData.role,
         site: newUserData.site,
-        pin: newUserData.pin || '****',
+        pin: '****',
         active: true,
       };
       updatedUsers = [...usersList, newUser];
     }
 
     try {
+      if (cleanPin) {
+        await fetchWithAuth('/api/auth/provision-user', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: cleanUsername,
+            password: cleanPin,
+            role: newUserData.role,
+            displayName: newUserData.fullName.trim(),
+            siteName: newUserData.site,
+          }),
+        });
+      }
       setUsersList(updatedUsers);
       await persistFullConfig({ users: updatedUsers });
       showToast(editingUserId ? 'Collaborateur mis à jour.' : 'Collaborateur ajouté et sauvegardé.', 'success');
@@ -2965,6 +3002,47 @@ CREATE TABLE IF NOT EXISTS sales (
               </div>
             </div>
 
+            <div className="bg-[#0c1222] border border-emerald-500/30 rounded-2xl p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <FileSpreadsheet className="text-emerald-400 shrink-0" size={18} />
+                  <h3 className="font-bold text-sm text-white">Modèles Excel (.xlsx) &amp; Importation de Données</h3>
+                </div>
+                <span className="text-[11px] font-mono text-emerald-400">8 modules importables</span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Exportez le classeur modèle officiel Excel (.xlsx) contenant toutes les feuilles préformatées, remplissez vos articles, lots, fournisseurs, patients, ordonnances, créances, commandes ou ventes, puis réimportez-les dans votre base active.
+              </p>
+              <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadAllExcelTemplatesWorkbook();
+                    showToast('Modèle Excel Global (8 feuilles + Instructions) téléchargé.', 'success');
+                  }}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <Download size={15} />
+                  <span>Télécharger Modèle Excel Global (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsImportModalOpen(true)}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <FileSpreadsheet size={15} />
+                  <span>Importer un Fichier Excel Rempli</span>
+                </button>
+              </div>
+              <ExcelImportModal
+                isOpen={settingsImportModalOpen}
+                onClose={() => setSettingsImportModalOpen(false)}
+                entityType="inventory"
+                availableEntities={IMPORT_ENTITY_ORDER}
+                exchangeRate={financialConfig.exchangeRateUSDToCDF}
+              />
+            </div>
+
             <div className="bg-[#0c1222] border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-3">
               <div className="flex items-center gap-2 text-amber-400">
                 <AlertTriangle size={18} className="shrink-0" />
@@ -3092,6 +3170,71 @@ CREATE TABLE IF NOT EXISTS sales (
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Choix Disposition Menu : Horizontal ou Vertical */}
+              <div className="bg-[#080d1a] border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-white">
+                      Disposition du Menu de Navigation (Horizontal ou Vertical)
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Choisissez entre une barre horizontale en haut ou une barre latérale verticale rétractable à gauche sur tablette et ordinateur.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-mono font-bold text-blue-400 uppercase shrink-0">
+                    Actif : {menuLayout === 'vertical' ? 'Menu Vertical' : 'Menu Horizontal'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuLayout('horizontal');
+                      showToast('Menu horizontal (en haut) activé.', 'success');
+                    }}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-3 ${
+                      menuLayout === 'horizontal'
+                        ? 'border-blue-500 ring-2 ring-blue-500/30 bg-blue-600/10'
+                        : 'border-slate-800 bg-[#0c1222] hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="w-11 h-11 rounded-xl bg-blue-600/15 border border-blue-500/30 text-blue-400 flex items-center justify-center shrink-0">
+                      <PanelTop size={20} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-bold text-xs text-white">Menu Horizontal (En haut)</div>
+                      <div className="text-[11px] text-slate-400">
+                        Barre compacte pleine largeur pour les écrans larges
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuLayout('vertical');
+                      showToast('Menu vertical (à gauche) activé.', 'success');
+                    }}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-3 ${
+                      menuLayout === 'vertical'
+                        ? 'border-blue-500 ring-2 ring-blue-500/30 bg-blue-600/10'
+                        : 'border-slate-800 bg-[#0c1222] hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="w-11 h-11 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                      <PanelLeft size={20} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-bold text-xs text-white">Menu Vertical (À gauche)</div>
+                      <div className="text-[11px] text-slate-400">
+                        Barre latérale rétractable idéale pour voir les 20 modules d’un coup
+                      </div>
+                    </div>
+                  </button>
+                </div>
               </div>
 
               {/* Aperçu en direct du contraste actuel */}

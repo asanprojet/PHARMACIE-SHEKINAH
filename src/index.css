@@ -344,3 +344,44 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* ============================================================================
+   PRINT ENGINE (#shekinah-print-root) — CLEAN WHITE PAPER MULTI-PAGE OUTPUT
+   ============================================================================ */
+@media print {
+  @page {
+    margin: 10mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body.shekinah-printing #root {
+    display: none !important;
+  }
+
+  #shekinah-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #shekinah-print-root thead {
+    display: table-header-group;
+  }
+
+  #shekinah-print-root tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+

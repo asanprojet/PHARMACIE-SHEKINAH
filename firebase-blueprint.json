@@ -197,6 +197,186 @@
         "updatedAt": { "type": "string" },
         "updatedBy": { "type": "string" }
       }
+    },
+    "CashSession": {
+      "title": "CashSession",
+      "description": "POS cash register session & Z-report",
+      "type": "object",
+      "properties": {
+        "cashier": { "type": "string" },
+        "openingUSD": { "type": "number" },
+        "openingCDF": { "type": "number" },
+        "countedUSD": { "type": "number" },
+        "countedCDF": { "type": "number" },
+        "totalSalesUSD": { "type": "number" },
+        "varianceUSD": { "type": "number" },
+        "status": { "type": "string" },
+        "openedAt": { "type": "string" },
+        "closedAt": { "type": "string" }
+      },
+      "required": ["cashier", "openingUSD", "status", "openedAt"]
+    },
+    "CashExpense": {
+      "title": "CashExpense",
+      "description": "Petty cash expense entry",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string" },
+        "description": { "type": "string" },
+        "amountUSD": { "type": "number" },
+        "amountCDF": { "type": "number" },
+        "currency": { "type": "string" },
+        "operator": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["category", "description", "amountUSD"]
+    },
+    "Transfer": {
+      "title": "Transfer",
+      "description": "Inter-site stock transfer order",
+      "type": "object",
+      "properties": {
+        "transferNumber": { "type": "string" },
+        "sourceSiteId": { "type": "string" },
+        "targetSiteId": { "type": "string" },
+        "productId": { "type": "string" },
+        "productName": { "type": "string" },
+        "lotNumber": { "type": "string" },
+        "quantity": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["transferNumber", "productId", "quantity", "status"]
+    },
+    "InventoryCount": {
+      "title": "InventoryCount",
+      "description": "Physical inventory count and regularization record",
+      "type": "object",
+      "properties": {
+        "campaignCode": { "type": "string" },
+        "productId": { "type": "string" },
+        "productName": { "type": "string" },
+        "theoreticalQty": { "type": "number" },
+        "countedQty": { "type": "number" },
+        "diffQty": { "type": "number" },
+        "varianceValueUSD": { "type": "number" },
+        "reason": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["campaignCode", "productId", "countedQty", "status"]
+    },
+    "SupplierInvoice": {
+      "title": "SupplierInvoice",
+      "description": "Wholesaler payable invoice",
+      "type": "object",
+      "properties": {
+        "invoiceRef": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "dueDate": { "type": "string" },
+        "totalUSD": { "type": "number" },
+        "paidUSD": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["invoiceRef", "supplierName", "totalUSD", "status"]
+    },
+    "InsurerBatch": {
+      "title": "InsurerBatch",
+      "description": "Consolidated third-party insurer billing batch",
+      "type": "object",
+      "properties": {
+        "batchNumber": { "type": "string" },
+        "insurerName": { "type": "string" },
+        "periodLabel": { "type": "string" },
+        "prescriptionCount": { "type": "number" },
+        "totalAmountUSD": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["batchNumber", "insurerName", "totalAmountUSD", "status"]
+    },
+    "NarcoticsLog": {
+      "title": "NarcoticsLog",
+      "description": "Controlled substances regulatory movement log",
+      "type": "object",
+      "properties": {
+        "productName": { "type": "string" },
+        "lotNumber": { "type": "string" },
+        "movementType": { "type": "string" },
+        "quantity": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "patientName": { "type": "string" },
+        "doctorName": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["productName", "movementType", "quantity"]
+    },
+    "ClinicalRule": {
+      "title": "ClinicalRule",
+      "description": "Drug interaction and allergy safety rule",
+      "type": "object",
+      "properties": {
+        "substanceA": { "type": "string" },
+        "substanceBOrAllergy": { "type": "string" },
+        "severity": { "type": "string" },
+        "advice": { "type": "string" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["substanceA", "substanceBOrAllergy", "severity"]
+    },
+    "NotificationLog": {
+      "title": "NotificationLog",
+      "description": "Patient and management WhatsApp/SMS reminder log",
+      "type": "object",
+      "properties": {
+        "channel": { "type": "string" },
+        "recipientName": { "type": "string" },
+        "phone": { "type": "string" },
+        "triggerType": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["channel", "recipientName", "message"]
+    },
+    "HrShift": {
+      "title": "HrShift",
+      "description": "Staff guard shift and commission rate assignment",
+      "type": "object",
+      "properties": {
+        "staffName": { "type": "string" },
+        "role": { "type": "string" },
+        "shiftType": { "type": "string" },
+        "date": { "type": "string" },
+        "startTime": { "type": "string" },
+        "endTime": { "type": "string" },
+        "commissionRatePercent": { "type": "number" }
+      },
+      "required": ["staffName", "shiftType", "date"]
+    },
+    "SaasTenant": {
+      "title": "SaasTenant",
+      "description": "Client pharmacy tenant managed in SaaS backoffice",
+      "type": "object",
+      "properties": {
+        "tenantCode": { "type": "string" },
+        "pharmacyName": { "type": "string" },
+        "city": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "monthlyFeeUSD": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["tenantCode", "pharmacyName", "status"]
+    },
+    "SaasLicense": {
+      "title": "SaasLicense",
+      "description": "Modular software license key",
+      "type": "object",
+      "properties": {
+        "licenseKey": { "type": "string" },
+        "tenantName": { "type": "string" },
+        "moduleIds": { "type": "array" },
+        "cycle": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["licenseKey", "moduleIds", "status"]
     }
   },
   "firestore": {
@@ -259,6 +439,54 @@
     "/sites/{siteId}/settings/{settingId}": {
       "schema": "Setting",
       "description": "Site-level settings"
+    },
+    "/sites/{siteId}/cash_sessions/{sessionId}": {
+      "schema": "CashSession",
+      "description": "Cash register sessions and Z-reports"
+    },
+    "/sites/{siteId}/cash_expenses/{expenseId}": {
+      "schema": "CashExpense",
+      "description": "Petty cash operational expenses"
+    },
+    "/sites/{siteId}/transfers/{transferId}": {
+      "schema": "Transfer",
+      "description": "Inter-site stock transfers"
+    },
+    "/sites/{siteId}/inventory_counts/{countId}": {
+      "schema": "InventoryCount",
+      "description": "Physical inventory counts and adjustments"
+    },
+    "/sites/{siteId}/supplier_invoices/{invoiceId}": {
+      "schema": "SupplierInvoice",
+      "description": "Wholesaler payable invoices"
+    },
+    "/sites/{siteId}/insurer_batches/{batchId}": {
+      "schema": "InsurerBatch",
+      "description": "Insurer billing batches"
+    },
+    "/sites/{siteId}/narcotics_logs/{logId}": {
+      "schema": "NarcoticsLog",
+      "description": "Controlled substances log"
+    },
+    "/sites/{siteId}/clinical_rules/{ruleId}": {
+      "schema": "ClinicalRule",
+      "description": "Clinical drug interaction and allergy rules"
+    },
+    "/sites/{siteId}/notifications_log/{notifId}": {
+      "schema": "NotificationLog",
+      "description": "Patient and management WhatsApp/SMS reminder logs"
+    },
+    "/sites/{siteId}/hr_shifts/{shiftId}": {
+      "schema": "HrShift",
+      "description": "Staff guard schedules and commission rates"
+    },
+    "/sites/{siteId}/saas_tenants/{tenantId}": {
+      "schema": "SaasTenant",
+      "description": "Partner client pharmacy tenants"
+    },
+    "/sites/{siteId}/saas_licenses/{licenseId}": {
+      "schema": "SaasLicense",
+      "description": "Modular activation license keys"
     }
   }
 }

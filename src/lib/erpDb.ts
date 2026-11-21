@@ -888,3 +888,66 @@ export const subscribeErpSettingsDoc = (onData: (data: any) => void): (() => voi
     if (fbUnsub) fbUnsub();
   };
 };
+
+export const saveErpSettingsPartial = async (
+  partial: Record<string, any>,
+  updatedBy = 'Administrateur'
+): Promise<Record<string, any>> => {
+  let existing: Record<string, any> = {};
+  try {
+    const raw = localStorage.getItem('pharmaflow_erp_settings');
+    if (raw) existing = JSON.parse(raw);
+  } catch {
+    // ignore parse error
+  }
+
+  const nowIso = new Date().toISOString();
+  const merged = {
+    ...existing,
+    ...partial,
+    updatedAt: nowIso,
+    updatedBy,
+  };
+
+  localStorage.setItem('pharmaflow_erp_settings', JSON.stringify(merged));
+  window.dispatchEvent(new CustomEvent('shekinah:settings-updated', { detail: merged }));
+
+  const cfg = getErpDbConfig();
+  const shouldSyncPg =
+    cfg.activeEngine === 'postgres_local' ||
+    cfg.activeEngine === 'cloud_sql_postgres' ||
+    (cfg.firebaseInterSiteSyncEnabled &&
+      (cfg.onlineSyncTarget === 'cloud_sql_postgres' || cfg.onlineSyncTarget === 'both'));
+
+  if (shouldSyncPg) {
+    const token = await getBackendAuthToken();
+    if (token) {
+      try {
+        await fetch('/api/db/settings', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(merged),
+        });
+      } catch (err) {
+        console.warn('Sauvegarde PostgreSQL différée:', err);
+      }
+    }
+  }
+
+  const shouldSyncFb =
+    cfg.activeEngine === 'firestore_hybrid' ||
+    (cfg.firebaseInterSiteSyncEnabled && cfg.onlineSyncTarget !== 'cloud_sql_postgres');
+
+  if (shouldSyncFb && hasFirebaseSession()) {
+    try {
+      await setDoc(doc(db, 'settings', 'config'), merged, { merge: true });
+    } catch (err) {
+      console.warn('Synchronisation Firebase settings différée:', err);
+    }
+  }
+
+  return merged;
+};

@@ -19,6 +19,9 @@ import {
   subscribeCollection,
   updateErpDoc,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import { buildExpiryReport } from './lib/reportExport';
+import ExcelImportButton from './components/ExcelImportButton';
 
 interface LotRecord {
   id: string;
@@ -257,11 +260,21 @@ export default function ExpiryManagement() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 w-full md:w-auto">
+        <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+          <ExcelImportButton entityType="lots" label="Importer Lots Excel" />
+          <ReportExportMenu
+            label="Rapports Lots / FEFO"
+            buildReport={() =>
+              buildExpiryReport(filteredLots, {
+                operator: currentUser?.displayName || currentUser?.email || 'Pharmacien',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+              })
+            }
+          />
           <button
             type="button"
             onClick={openNewLotModal}
-            className="w-full md:w-auto justify-center min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+            className="flex-1 sm:flex-none justify-center min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
           >
             <Plus size={15} /> Enregistrer un Nouveau Lot
           </button>

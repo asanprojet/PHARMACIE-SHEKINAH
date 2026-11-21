@@ -7,8 +7,10 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider } from './ToastContext';
 import { ThemeProvider } from './ThemeContext';
+import { ModuleProvider } from './ModuleContext';
 import Login from './Login';
 import ProfessionalLayout from './ProfessionalLayout';
+import ReportPrintHost from './components/ReportPrintHost';
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { currentUser, authReady } = useAuth();
@@ -32,19 +34,22 @@ export default function App() {
     <ThemeProvider>
       <ToastProvider>
         <AuthProvider>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/login" element={<Login />} />
-              <Route
-                path="/*"
-                element={
-                  <ProtectedRoute>
-                    <ProfessionalLayout />
-                  </ProtectedRoute>
-                }
-              />
-            </Routes>
-          </BrowserRouter>
+          <ModuleProvider>
+            <BrowserRouter>
+              <Routes>
+                <Route path="/login" element={<Login />} />
+                <Route
+                  path="/*"
+                  element={
+                    <ProtectedRoute>
+                      <ProfessionalLayout />
+                    </ProtectedRoute>
+                  }
+                />
+              </Routes>
+            </BrowserRouter>
+            <ReportPrintHost />
+          </ModuleProvider>
         </AuthProvider>
       </ToastProvider>
     </ThemeProvider>

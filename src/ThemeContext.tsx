@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
 export type ThemeMode = 'dark' | 'light' | 'emerald' | 'ocean' | 'high_contrast';
+export type MenuLayout = 'horizontal' | 'vertical';
 
 export interface ThemeDefinition {
   id: ThemeMode;
@@ -145,6 +146,7 @@ export const THEME_OPTIONS: ThemeDefinition[] = [
 ];
 
 const STORAGE_KEY = 'shekinah_theme_mode';
+const MENU_LAYOUT_STORAGE_KEY = 'shekinah_menu_layout';
 
 interface ThemeContextValue {
   theme: ThemeMode;
@@ -152,6 +154,9 @@ interface ThemeContextValue {
   cycleLightDark: () => void;
   themeMeta: ThemeDefinition;
   isLight: boolean;
+  menuLayout: MenuLayout;
+  setMenuLayout: (layout: MenuLayout) => void;
+  toggleMenuLayout: () => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -176,8 +181,29 @@ const resolveInitialTheme = (): ThemeMode => {
   return 'dark';
 };
 
+const resolveInitialMenuLayout = (): MenuLayout => {
+  try {
+    const saved = localStorage.getItem(MENU_LAYOUT_STORAGE_KEY) as MenuLayout | null;
+    if (saved === 'horizontal' || saved === 'vertical') {
+      return saved;
+    }
+    const erpRaw = localStorage.getItem('pharmaflow_erp_settings');
+    if (erpRaw) {
+      const parsed = JSON.parse(erpRaw);
+      const fromErp = parsed?.appearance?.menuLayout as MenuLayout | undefined;
+      if (fromErp === 'horizontal' || fromErp === 'vertical') {
+        return fromErp;
+      }
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return 'horizontal';
+};
+
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setThemeState] = useState<ThemeMode>(resolveInitialTheme);
+  const [menuLayout, setMenuLayoutState] = useState<MenuLayout>(resolveInitialMenuLayout);
 
   const themeMeta = useMemo(
     () => THEME_OPTIONS.find((t) => t.id === theme) || THEME_OPTIONS[0],
@@ -205,12 +231,28 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [theme, themeMeta]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(MENU_LAYOUT_STORAGE_KEY, menuLayout);
+    } catch {
+      // ignore storage errors
+    }
+  }, [menuLayout]);
+
   const setTheme = (mode: ThemeMode) => {
     setThemeState(mode);
   };
 
   const cycleLightDark = () => {
     setThemeState((prev) => (prev === 'light' ? 'dark' : 'light'));
+  };
+
+  const setMenuLayout = (layout: MenuLayout) => {
+    setMenuLayoutState(layout);
+  };
+
+  const toggleMenuLayout = () => {
+    setMenuLayoutState((prev) => (prev === 'horizontal' ? 'vertical' : 'horizontal'));
   };
 
   return (
@@ -221,6 +263,9 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         cycleLightDark,
         themeMeta,
         isLight: themeMeta.isLight,
+        menuLayout,
+        setMenuLayout,
+        toggleMenuLayout,
       }}
     >
       {children}

@@ -22,6 +22,13 @@ import {
   toDateValue,
   updateErpDoc,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import {
+  buildCreditsReport,
+  buildInvoicesReport,
+  buildSingleInvoiceReport,
+} from './lib/reportExport';
+import ExcelImportButton from './components/ExcelImportButton';
 
 interface InvoicesAndCreditsProps {
   initialTab?: 'invoices' | 'credits';
@@ -321,6 +328,26 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               + Nouveau Dossier Crédit
             </button>
           )}
+
+          <ExcelImportButton
+            entityType={activeSubTab === 'credits' ? 'credits' : 'sales'}
+            availableEntities={['sales', 'credits']}
+            label="Importer Excel"
+            exchangeRate={exchangeRate}
+          />
+          <ReportExportMenu
+            label={activeSubTab === 'invoices' ? 'Exporter Factures' : 'Exporter Créances'}
+            buildReport={() => {
+              const ctx = {
+                operator: currentUser?.displayName || currentUser?.email || 'Comptable',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+                exchangeRate,
+              };
+              return activeSubTab === 'invoices'
+                ? buildInvoicesReport(filteredSales, ctx)
+                : buildCreditsReport(filteredCredits, ctx);
+            }}
+          />
         </div>
       </div>
 
@@ -729,16 +756,21 @@ export default function InvoicesAndCredits({ initialTab }: InvoicesAndCreditsPro
               </div>
             </div>
 
-            <button
-              onClick={() => {
-                window.print();
-                showToast(`Impression du ticket ${selectedInvoice.ticketId || ''} lancée.`, 'info');
-                setIsInvoiceModalOpen(false);
-              }}
-              className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2"
-            >
-              <Printer size={16} /> Imprimer Ticket Thermique
-            </button>
+            <div className="pt-2 space-y-2 border-t border-slate-800">
+              <div className="text-[10px] font-sans font-bold uppercase tracking-wider text-slate-400">
+                Imprimer ou enregistrer cette facture :
+              </div>
+              <ReportExportMenu
+                variant="inline"
+                buildReport={() =>
+                  buildSingleInvoiceReport(selectedInvoice, {
+                    operator: currentUser?.displayName || currentUser?.email || 'Caissier',
+                    siteName: currentUser?.siteName || 'Pharmacie Centrale',
+                    exchangeRate,
+                  })
+                }
+              />
+            </div>
           </div>
         )}
       </Modal>

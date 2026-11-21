@@ -24,6 +24,9 @@ import {
   subscribeCollection,
   updateErpDoc,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import { buildInventoryReport } from './lib/reportExport';
+import ExcelImportButton from './components/ExcelImportButton';
 
 export default function Inventory() {
   const { authReady, currentUser } = useAuth();
@@ -348,6 +351,21 @@ export default function Inventory() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+          <ExcelImportButton
+            entityType="inventory"
+            label="Importer Excel"
+            exchangeRate={exchangeRate}
+          />
+          <ReportExportMenu
+            label="Rapports Stock"
+            buildReport={() =>
+              buildInventoryReport(filteredProducts, {
+                operator: currentUser?.displayName || currentUser?.email || 'Gestionnaire Stock',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+                exchangeRate,
+              })
+            }
+          />
           <button
             type="button"
             onClick={handleSeed}

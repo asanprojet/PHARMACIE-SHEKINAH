@@ -10,6 +10,7 @@ import {
   Barcode,
   Printer,
   X,
+  ShieldAlert,
 } from 'lucide-react';
 import { seedDatabase } from './seedDatabase';
 import Modal from './Modal';
@@ -22,6 +23,8 @@ import {
   incrementErpDocField,
   subscribeCollection,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import { buildSingleInvoiceReport } from './lib/reportExport';
 
 export default function Sales() {
   const { authReady, currentUser } = useAuth();
@@ -42,6 +45,9 @@ export default function Sales() {
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState<boolean>(false);
   const [exchangeRate, setExchangeRate] = useState<number>(2230);
   const [mobilePane, setMobilePane] = useState<'catalog' | 'split' | 'cart'>('split');
+  const [patients, setPatients] = useState<any[]>([]);
+  const [clinicalRules, setClinicalRules] = useState<any[]>([]);
+  const [selectedPatientId, setSelectedPatientId] = useState<string>('');
 
   useEffect(() => {
     if (!authReady || !currentUser) return;
@@ -56,6 +62,9 @@ export default function Sales() {
       }
     );
 
+    const unsubPatients = subscribeCollection(siteId, 'patients', setPatients, () => {});
+    const unsubRules = subscribeCollection(siteId, 'clinical_rules', setClinicalRules, () => {});
+
     getErpSettingsDoc()
       .then((cfg) => {
         if (cfg?.financial?.exchangeRateUSDToCDF) {
@@ -64,7 +73,11 @@ export default function Sales() {
       })
       .catch(() => {});
 
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      unsubPatients();
+      unsubRules();
+    };
   }, [siteId, authReady, currentUser, showToast]);
 
   const addToCart = (product: any) => {
@@ -274,6 +287,65 @@ export default function Sales() {
   const totalCartItems = cart.reduce((a, b) => a + (Number(b.qty) || 0), 0);
   const showCatalog = mobilePane === 'catalog' || mobilePane === 'split';
   const showCart = mobilePane === 'cart' || mobilePane === 'split';
+
+  const selectedPatient = patients.find((pt) => pt.id === selectedPatientId) || null;
+
+  const clinicalAlerts = (() => {
+    if (cart.length === 0) return [];
+    const alerts: Array<{ severity: 'CONTRE_INDICATION' | 'PRECAUTION'; message: string }> = [];
+    const cartText = cart.map((c) => `${c.name || ''} ${c.category || ''} ${c.brand || ''}`.toLowerCase());
+
+    // 1. Check selected patient's recorded allergies against cart products & rules
+    const rawAllergies = String(selectedPatient?.allergies || '').trim();
+    if (rawAllergies && rawAllergies.toLowerCase() !== 'aucune' && rawAllergies.toLowerCase() !== 'ras') {
+      const tokens = rawAllergies
+        .toLowerCase()
+        .split(/[,;/\s]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3);
+
+      for (const item of cart) {
+        const itemLabel = `${item.name || ''} ${item.category || ''} ${item.brand || ''}`.toLowerCase();
+        for (const tok of tokens) {
+          if (itemLabel.includes(tok)) {
+            alerts.push({
+              severity: 'CONTRE_INDICATION',
+              message: `Allergie patient (« ${selectedPatient.allergies} ») détectée pour « ${item.name} ».`,
+            });
+          }
+        }
+      }
+    }
+
+    // 2. Check active clinical_rules (drug-drug in cart OR drug-allergy with selectedPatient)
+    for (const rule of clinicalRules) {
+      if (rule.active === false) continue;
+      const a = String(rule.substanceA || '').trim().toLowerCase();
+      const b = String(rule.substanceBOrAllergy || '').trim().toLowerCase();
+      if (!a || !b) continue;
+
+      const hasA = cartText.some((txt) => txt.includes(a));
+      const hasB = cartText.some((txt) => txt.includes(b));
+      const allergyText = rawAllergies.toLowerCase();
+
+      if (hasA && hasB) {
+        alerts.push({
+          severity: rule.severity === 'PRECAUTION' ? 'PRECAUTION' : 'CONTRE_INDICATION',
+          message: `Interaction ${rule.substanceA} + ${rule.substanceBOrAllergy} : ${rule.advice}`,
+        });
+      } else if (
+        allergyText &&
+        ((hasA && allergyText.includes(b)) || (hasB && allergyText.includes(a)))
+      ) {
+        alerts.push({
+          severity: rule.severity === 'PRECAUTION' ? 'PRECAUTION' : 'CONTRE_INDICATION',
+          message: `Risque allergique (${rule.substanceA} / ${rule.substanceBOrAllergy}) : ${rule.advice}`,
+        });
+      }
+    }
+
+    return alerts;
+  })();
 
   return (
     <div className="flex flex-col lg:flex-row min-h-full lg:h-full bg-[#070b14] text-slate-100 font-sans select-none">
@@ -554,23 +626,54 @@ export default function Sales() {
           )}
         </div>
 
-        <div className="mb-3">
-          <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-            CLIENT COMPTOIR / FACTURATION
+        <div className="mb-3 space-y-2">
+          <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+            PATIENT / CLIENT COMPTOIR
           </span>
           <div className="flex items-center bg-[#0d1322] border border-slate-800 rounded-xl px-3 min-h-[40px] text-xs font-medium text-slate-200">
             <User size={15} className="text-slate-400 mr-2 shrink-0" />
             <select
-              value={clientType}
-              onChange={(e) => setClientType(e.target.value)}
+              value={selectedPatientId ? `PATIENT:${selectedPatientId}` : clientType}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val.startsWith('PATIENT:')) {
+                  const pId = val.replace('PATIENT:', '');
+                  const pt = patients.find((x) => x.id === pId);
+                  setSelectedPatientId(pId);
+                  if (pt) {
+                    const ins = pt.insuranceName ? ` (${pt.insuranceName} ${pt.insuranceRate || 0}%)` : '';
+                    setClientType(`${pt.fullName}${ins}`);
+                  }
+                } else {
+                  setSelectedPatientId('');
+                  setClientType(val);
+                }
+              }}
               className="bg-transparent w-full py-2 text-slate-200 focus:outline-none cursor-pointer min-w-0"
             >
               <option value="CLIENT COMPTOIR / ANONYME">CLIENT COMPTOIR (Espèces / Direct)</option>
               <option value="ASSURANCE ASCOMA (80% PRIS EN CHARGE)">ASSURANCE ASCOMA (80%)</option>
               <option value="ENTREPRISE CONVENTIONNÉE (CREDIT)">ENTREPRISE MINIÈRE (Crédit)</option>
               <option value="PATIENT CHRONIQUE (FIDÉLITÉ GOLD)">PATIENT CHRONIQUE (Fidélité)</option>
+              {patients.length > 0 && (
+                <optgroup label="Dossiers Patients Enregistrés">
+                  {patients.map((pt) => (
+                    <option key={pt.id} value={`PATIENT:${pt.id}`}>
+                      {pt.fullName} {pt.allergies && pt.allergies !== 'Aucune' ? `⚠ Allergies: ${pt.allergies}` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
+          {selectedPatient && selectedPatient.allergies && selectedPatient.allergies !== 'Aucune' && (
+            <div className="text-[11px] px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 flex items-center gap-1.5">
+              <ShieldAlert size={13} className="shrink-0" />
+              <span className="truncate">
+                Allergie(s) dossier : <strong>{selectedPatient.allergies}</strong>
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="space-y-3 pt-3 border-t border-slate-800/90 text-xs">
@@ -682,6 +785,20 @@ export default function Sales() {
             </div>
           </div>
 
+          {clinicalAlerts.length > 0 && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 space-y-1 text-[11px]">
+              <div className="font-bold text-rose-300 flex items-center gap-1.5">
+                <ShieldAlert size={14} className="shrink-0" />
+                <span>Alerte Pharmacologique ({clinicalAlerts.length})</span>
+              </div>
+              {clinicalAlerts.map((al, idx) => (
+                <div key={idx} className="text-rose-200 leading-snug">
+                  • {al.message}
+                </div>
+              ))}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={finalizeSale}
@@ -753,18 +870,35 @@ export default function Sales() {
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row gap-2">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex-1 min-h-[42px] py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Printer size={16} /> Imprimer Ticket
-              </button>
+            <div className="pt-3 border-t border-slate-800 space-y-2.5">
+              <div className="text-[10px] font-sans font-bold uppercase tracking-wider text-slate-400">
+                Imprimer ou enregistrer le reçu :
+              </div>
+              <ReportExportMenu
+                variant="inline"
+                buildReport={() =>
+                  buildSingleInvoiceReport(
+                    {
+                      ticketId: lastTicket.id,
+                      date: lastTicket.date,
+                      cashier: lastTicket.cashier,
+                      client: lastTicket.client || clientType,
+                      items: lastTicket.items,
+                      totalUSD: lastTicket.totalUSD,
+                      paymentMethod: lastTicket.paymentMethod,
+                    },
+                    {
+                      operator: lastTicket.cashier,
+                      siteName: currentUser?.siteName || 'Pharmacie Centrale',
+                      exchangeRate,
+                    }
+                  )
+                }
+              />
               <button
                 type="button"
                 onClick={() => setIsReceiptModalOpen(false)}
-                className="min-h-[42px] px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl cursor-pointer"
+                className="w-full min-h-[40px] px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl cursor-pointer font-sans"
               >
                 Fermer
               </button>

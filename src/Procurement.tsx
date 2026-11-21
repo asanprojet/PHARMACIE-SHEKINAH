@@ -24,6 +24,13 @@ import {
   toDateValue,
   updateErpDoc,
 } from './lib/erpDb';
+import ReportExportMenu from './components/ReportExportMenu';
+import {
+  buildProcurementReport,
+  buildStockAlertsReport,
+  buildSuppliersOnlyReport,
+} from './lib/reportExport';
+import ExcelImportButton from './components/ExcelImportButton';
 
 export default function Procurement() {
   const { authReady, currentUser } = useAuth();
@@ -433,6 +440,26 @@ export default function Procurement() {
               <Plus size={15} /> Nouveau Bon de Commande
             </button>
           )}
+
+          <ExcelImportButton
+            entityType={activeTab === 'suppliers' ? 'suppliers' : 'procurement'}
+            availableEntities={['procurement', 'suppliers']}
+            label="Importer Excel"
+            exchangeRate={exchangeRate}
+          />
+          <ReportExportMenu
+            label="Rapports Achats"
+            buildReport={() => {
+              const ctx = {
+                operator: currentUser?.displayName || currentUser?.email || 'Acheteur',
+                siteName: currentUser?.siteName || 'Pharmacie Centrale',
+                exchangeRate,
+              };
+              if (activeTab === 'alerts') return buildStockAlertsReport(alerts, ctx);
+              if (activeTab === 'suppliers') return buildSuppliersOnlyReport(activeSuppliers, ctx);
+              return buildProcurementReport(orders, activeSuppliers, ctx);
+            }}
+          />
         </div>
       </div>
 
