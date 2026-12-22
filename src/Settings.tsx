@@ -7,6 +7,7 @@ import {
   DollarSign,
   Printer,
   Users,
+  Shield,
   ShieldCheck,
   Database,
   RefreshCw,
@@ -43,7 +44,7 @@ import { getBackendAuthToken } from './lib/erpDb';
 import { downloadAllExcelTemplatesWorkbook, IMPORT_ENTITY_ORDER } from './lib/excelImport';
 import ExcelImportModal from './components/ExcelImportModal';
 
-export default function Settings() {
+export default function Settings({ onOpenAccessControl }: { onOpenAccessControl?: () => void }) {
   const { authReady, firebaseUser, currentUser } = useAuth();
   const { showToast, confirmAction } = useToast();
   const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout } = useTheme();
@@ -1741,13 +1742,25 @@ export default function Settings() {
                 <p className="text-xs text-slate-400">Sécurité granulaire conforme aux bonnes pratiques de distribution pharmaceutique (BPD).</p>
               </div>
 
-              <button
-                onClick={openCreateUserModal}
-                className="flex items-center justify-center gap-2 px-3.5 py-2 min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-blue-600/30 cursor-pointer w-full sm:w-auto shrink-0"
-              >
-                <Plus size={15} />
-                <span>Nouveau Collaborateur</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                {onOpenAccessControl && (
+                  <button
+                    type="button"
+                    onClick={onOpenAccessControl}
+                    className="flex items-center justify-center gap-2 px-3.5 py-2 min-h-[40px] bg-emerald-600/15 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <Shield size={15} />
+                    <span>Centre RBAC : Rôles &amp; Matrice des Accès</span>
+                  </button>
+                )}
+                <button
+                  onClick={openCreateUserModal}
+                  className="flex items-center justify-center gap-2 px-3.5 py-2 min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-blue-600/30 cursor-pointer w-full sm:w-auto shrink-0"
+                >
+                  <Plus size={15} />
+                  <span>Nouveau Collaborateur</span>
+                </button>
+              </div>
             </div>
 
             {/* Cartes Collaborateurs Mobile (< md) */}
@@ -1956,6 +1969,20 @@ export default function Settings() {
                           <option key={s.id} value={s.name}>{s.name} ({s.city})</option>
                         ))}
                       </select>
+                    </div>
+
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">
+                        Nouveau Mot de Passe / PIN {editingUserId ? '(laisser vide pour conserver)' : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={newUserData.pin}
+                        onChange={(e) => setNewUserData({ ...newUserData, pin: e.target.value })}
+                        placeholder="Minimum 4 caractères"
+                        autoComplete="new-password"
+                        className="w-full bg-[#080d1a] border border-slate-700 rounded-xl px-3 py-2 min-h-[40px] text-xs font-mono text-white"
+                      />
                     </div>
                   </div>
 

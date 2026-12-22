@@ -8,6 +8,7 @@ import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider } from './ToastContext';
 import { ThemeProvider } from './ThemeContext';
 import { ModuleProvider } from './ModuleContext';
+import { RbacProvider } from './RbacContext';
 import Login from './Login';
 import ProfessionalLayout from './ProfessionalLayout';
 import ReportPrintHost from './components/ReportPrintHost';
@@ -34,22 +35,24 @@ export default function App() {
     <ThemeProvider>
       <ToastProvider>
         <AuthProvider>
-          <ModuleProvider>
-            <BrowserRouter>
-              <Routes>
-                <Route path="/login" element={<Login />} />
-                <Route
-                  path="/*"
-                  element={
-                    <ProtectedRoute>
-                      <ProfessionalLayout />
-                    </ProtectedRoute>
-                  }
-                />
-              </Routes>
-            </BrowserRouter>
-            <ReportPrintHost />
-          </ModuleProvider>
+          <RbacProvider>
+            <ModuleProvider>
+              <BrowserRouter>
+                <Routes>
+                  <Route path="/login" element={<Login />} />
+                  <Route
+                    path="/*"
+                    element={
+                      <ProtectedRoute>
+                        <ProfessionalLayout />
+                      </ProtectedRoute>
+                    }
+                  />
+                </Routes>
+              </BrowserRouter>
+              <ReportPrintHost />
+            </ModuleProvider>
+          </RbacProvider>
         </AuthProvider>
       </ToastProvider>
     </ThemeProvider>

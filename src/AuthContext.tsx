@@ -15,15 +15,7 @@ export interface AppUserProfile {
   email: string;
   displayName: string;
   username?: string;
-  role:
-    | 'super_admin'
-    | 'owner'
-    | 'pharmacist'
-    | 'senior_pharmacist'
-    | 'cashier'
-    | 'stock_manager'
-    | 'accountant'
-    | 'auditor';
+  role: string;
   roleTitle: string;
   siteId: string;
   siteName: string;
@@ -297,15 +289,16 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       }
 
       localTokenRef.current = data.token;
-      const resolvedRoleKey =
-        data.user?.role && defaultProfiles[data.user.role] ? data.user.role : roleKey;
+      const resolvedRoleKey = String(data.user?.role || roleKey || 'cashier');
       const roleBase = defaultProfiles[resolvedRoleKey] || base;
       const resolvedProfile: AppUserProfile = {
         ...roleBase,
         uid: data.user?.uid || `LOCAL-${cleanUser.toLowerCase()}-${resolvedRoleKey}`,
+        role: resolvedRoleKey,
+        roleTitle: data.user?.roleTitle || roleBase.roleTitle,
         email: data.user?.email || roleBase.email,
         displayName: data.user?.displayName || customName || roleBase.displayName,
-        username: cleanUser,
+        username: data.user?.username || cleanUser,
         siteId: data.user?.siteId || roleBase.siteId,
         siteName: data.user?.siteName || roleBase.siteName,
         authMode: 'local',

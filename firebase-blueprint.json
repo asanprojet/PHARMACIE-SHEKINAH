@@ -198,6 +198,20 @@
         "updatedBy": { "type": "string" }
       }
     },
+    "RbacConfig": {
+      "title": "RbacConfig",
+      "description": "Role-based access control configuration (roles, permission matrix, user assignments, and RBAC audit log; no password hashes)",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "roles": { "type": "array" },
+        "users": { "type": "array" },
+        "audit": { "type": "array" },
+        "updatedAt": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["roles", "users"]
+    },
     "CashSession": {
       "title": "CashSession",
       "description": "POS cash register session & Z-report",
@@ -391,6 +405,10 @@
     "/settings/{settingId}": {
       "schema": "Setting",
       "description": "Global ERP settings"
+    },
+    "/settings/rbac": {
+      "schema": "RbacConfig",
+      "description": "Global RBAC roles, permissions matrix, and non-secret user assignments"
     },
     "/sites/{siteId}": {
       "schema": "Site",

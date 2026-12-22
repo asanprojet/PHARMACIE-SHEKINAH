@@ -33,6 +33,8 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [selectedRole, setSelectedRole] = useState('super_admin');
   const [errorMsg, setErrorMsg] = useState('');
+  const [showRecoveryHint, setShowRecoveryHint] = useState(false);
+  const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
 
   const dbConfig = useMemo(() => getErpDbConfig(), []);
   const engineLabel = useMemo(() => getEngineDisplayLabel(dbConfig.activeEngine), [dbConfig.activeEngine]);
@@ -45,6 +47,7 @@ export default function Login() {
       .then((data) => {
         if (active && data && typeof data.requiresSetup === 'boolean') {
           setRequiresSetup(data.requiresSetup);
+          setEnvPasscodeConfigured(Boolean(data.envPasscodeConfigured));
         } else if (active) {
           setRequiresSetup(false);
         }
@@ -57,13 +60,36 @@ export default function Login() {
     };
   }, []);
 
-  const roles = [
+  const [roles, setRoles] = useState([
     { id: 'super_admin', label: 'Super Admin / Architecte', desc: 'Accès système intégral et supervision' },
     { id: 'pharmacist', label: 'Pharmacien Titulaire', desc: 'Validation ordonnances et délivrance' },
     { id: 'cashier', label: 'Caissier Comptoir', desc: 'Point de vente POS et encaissement' },
     { id: 'stock_manager', label: 'Gestionnaire Stock', desc: 'Approvisionnements et dépôts' },
     { id: 'accountant', label: 'Comptable / Auditeur', desc: 'Journaux comptables et bilans' },
-  ];
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/public-roles')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data?.roles) && data.roles.length > 0) {
+          setRoles(
+            data.roles.map((r: any) => ({
+              id: String(r.id),
+              label: String(r.name),
+              desc: String(r.description || ''),
+            }))
+          );
+        }
+      })
+      .catch(() => {
+        // Keep default fallback list
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleGoogleLogin = async () => {
     setErrorMsg('');
@@ -412,6 +438,34 @@ export default function Login() {
                     </>
                   )}
                 </button>
+
+                <div className="text-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryHint((prev) => !prev)}
+                    className="text-[11px] text-blue-400 hover:text-blue-300 underline underline-offset-2 cursor-pointer"
+                  >
+                    Mot de passe oublié ?
+                  </button>
+                </div>
+
+                {showRecoveryHint && (
+                  <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700 text-[11px] text-slate-300 leading-relaxed space-y-1.5">
+                    <div className="font-bold text-white">Récupération d&apos;accès Administrateur :</div>
+                    <p>
+                      1. Connectez-vous immédiatement via le bouton <strong>Se connecter avec Google (Cloud)</strong> ci-dessous.
+                    </p>
+                    {envPasscodeConfigured ? (
+                      <p>
+                        2. Un mot de passe serveur (<span className="font-mono text-amber-300">ERP_ADMIN_PASSCODE</span>) est actif dans les <strong>Secrets</strong> de la plateforme : modifiez-le dans le panneau Secrets pour changer le mot de passe <span className="font-mono text-blue-300">admin</span>.
+                      </p>
+                    ) : (
+                      <p>
+                        2. Une fois connecté avec Google, modifiez le mot de passe du compte <span className="font-mono text-blue-300">admin</span> dans <strong>Paramètres &rarr; Utilisateurs &amp; Accès</strong>.
+                      </p>
+                    )}
+                  </div>
+                )}
               </form>
             </>
           )}

@@ -35,10 +35,15 @@ import {
   PanelTop,
   ChevronLeft,
   ChevronRight,
+  UserCog,
+  Eye,
+  ShieldOff,
 } from 'lucide-react';
 import { subscribeCollection, subscribeErpSettingsDoc } from './lib/erpDb';
 import { MODULES_CATALOG, TAB_TO_MODULE_ID } from './lib/modulesCatalog';
+import type { RbacResourceId } from './lib/rbacCatalog';
 import ModuleLockedGate from './components/ModuleLockedGate';
+import AccessDeniedGate from './components/AccessDeniedGate';
 
 import Sales from './Sales';
 
@@ -60,11 +65,13 @@ const NarcoticsAndSafety = lazy(() => import('./NarcoticsAndSafety'));
 const NotificationsAndReminders = lazy(() => import('./NotificationsAndReminders'));
 const HrAndCommissions = lazy(() => import('./HrAndCommissions'));
 const SaasBackoffice = lazy(() => import('./SaasBackoffice'));
+const AccessControlCenter = lazy(() => import('./AccessControlCenter'));
 
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 import { useTheme, THEME_OPTIONS } from './ThemeContext';
 import { useModules } from './ModuleContext';
+import { useRbac } from './RbacContext';
 import { useNavigate } from 'react-router-dom';
 import { formatReadableError } from './firestoreUtils';
 
@@ -88,13 +95,23 @@ type TabId =
   | 'hr'
   | 'saas_admin'
   | 'modules'
+  | 'access_control'
   | 'settings';
 
 export default function ProfessionalLayout() {
-  const { authReady, firebaseUser, currentUser, logout, switchRole } = useAuth();
+  const { authReady, firebaseUser, currentUser, logout } = useAuth();
   const { showToast } = useToast();
   const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout, toggleMenuLayout } = useTheme();
   const { isTabUnlocked, activeModuleCount, trialModuleCount } = useModules();
+  const {
+    roles: rbacRoles,
+    activeRole,
+    actualRole,
+    simulatedRoleId,
+    canSwitchRoles,
+    setSimulatedRole,
+    hasPermission,
+  } = useRbac();
   const navigate = useNavigate();
   const siteId = currentUser?.siteId || 'site1';
 
@@ -249,8 +266,16 @@ export default function ProfessionalLayout() {
       shortcut: 'F1',
       icon: Blocks,
     },
+    { id: 'access_control', label: 'Utilisateurs & Rôles', shortLabel: 'Accès', shortcut: 'U1', icon: UserCog },
     { id: 'settings', label: 'Paramètres ERP', shortLabel: 'Réglages', shortcut: 'F11', icon: SettingsIcon },
   ];
+
+  const allowedNavItems = navItems.filter((item) =>
+    hasPermission(item.id as RbacResourceId, 'view')
+  );
+
+  // If the current role loses access to activeTab, move gracefully to the first allowed tab
+  const firstAllowedTab = allowedNavItems[0]?.id || 'sales';
 
   const engineLabel =
     activeDbEngine === 'postgres_local'
@@ -472,21 +497,34 @@ export default function ProfessionalLayout() {
                 <span className="font-bold text-white max-w-[110px] truncate">
                   {currentUser?.displayName || 'Opérateur'}
                 </span>
-                <select
-                  value={currentUser?.role || 'super_admin'}
-                  onChange={(e) => {
-                    switchRole(e.target.value);
-                    showToast('Profil opérationnel mis à jour.', 'info');
-                  }}
-                  aria-label="Changer de rôle actif"
-                  className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 focus:outline-none cursor-pointer"
-                >
-                  <option value="super_admin" className="bg-slate-900 text-white">ADMIN</option>
-                  <option value="pharmacist" className="bg-slate-900 text-white">PHARMACIEN</option>
-                  <option value="cashier" className="bg-slate-900 text-white">CAISSE</option>
-                  <option value="stock_manager" className="bg-slate-900 text-white">STOCK</option>
-                  <option value="accountant" className="bg-slate-900 text-white">FINANCE</option>
-                </select>
+                {canSwitchRoles ? (
+                  <select
+                    value={activeRole.id}
+                    onChange={(e) => {
+                      const nextRoleId = e.target.value;
+                      setSimulatedRole(nextRoleId === actualRole.id ? null : nextRoleId);
+                      const nextMeta = rbacRoles.find((r) => r.id === nextRoleId);
+                      showToast(
+                        nextRoleId === actualRole.id
+                          ? `Retour au rôle ${actualRole.name}.`
+                          : `Aperçu actif : rôle « ${nextMeta?.name || nextRoleId} ».`,
+                        'info'
+                      );
+                    }}
+                    aria-label="Prévisualiser un rôle actif"
+                    className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 focus:outline-none cursor-pointer max-w-[130px] truncate"
+                  >
+                    {rbacRoles.map((r) => (
+                      <option key={r.id} value={r.id} className="bg-slate-900 text-white">
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 max-w-[130px] truncate">
+                    {activeRole.name}
+                  </span>
+                )}
               </div>
               <div className="hidden xl:flex text-[10px] text-emerald-400 items-center gap-1 mt-0.5">
                 <ShieldCheck size={11} />{' '}
@@ -509,13 +547,36 @@ export default function ProfessionalLayout() {
         </div>
       </header>
 
+      {/* SIMULATION BANNER WHEN ADMIN PREVIEWS ANOTHER ROLE */}
+      {simulatedRoleId && (
+        <div className="bg-amber-500/15 border-b border-amber-500/40 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 shrink-0 z-20">
+          <div className="flex items-center gap-2">
+            <Eye size={14} className="text-amber-400 shrink-0" />
+            <span>
+              <strong>Mode Aperçu RBAC :</strong> vous visualisez l&apos;ERP avec les accès du rôle{' '}
+              <strong className="text-white">{activeRole.name}</strong> ({allowedNavItems.length}/{navItems.length} modules visibles).
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSimulatedRole(null);
+              showToast(`Retour à votre rôle ${actualRole.name}.`, 'info');
+            }}
+            className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+          >
+            Quitter l&apos;aperçu ({actualRole.name})
+          </button>
+        </div>
+      )}
+
       {/* 2. DESKTOP / TABLET HORIZONTAL NAVIGATION BAR (md+, si mode horizontal actif) */}
       {menuLayout === 'horizontal' && (
         <nav
           aria-label="Navigation horizontale"
           className="hidden md:flex h-[50px] bg-[#0c1220] border-b border-slate-800/90 px-4 lg:px-6 items-center gap-1.5 overflow-x-auto shrink-0 z-20 scrollbar-none"
         >
-          {navItems.map((item) => {
+          {allowedNavItems.map((item) => {
             const isActive = activeTab === item.id;
             const Icon = item.icon;
             const locked = !isTabUnlocked(item.id);
@@ -622,21 +683,34 @@ export default function ProfessionalLayout() {
                     {currentUser?.authMode === 'local' ? 'Poste Local' : 'Google Cloud'}
                   </span>
                 </div>
-                <select
-                  value={currentUser?.role || 'super_admin'}
-                  onChange={(e) => {
-                    switchRole(e.target.value);
-                    showToast('Profil opérationnel mis à jour.', 'info');
-                  }}
-                  aria-label="Changer de rôle actif"
-                  className="w-full min-h-[38px] bg-[#080d1a] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-amber-300 focus:outline-none"
-                >
-                  <option value="super_admin">SUPER ADMIN</option>
-                  <option value="pharmacist">PHARMACIEN TITULAIRE</option>
-                  <option value="cashier">CAISSIER COMPTOIR</option>
-                  <option value="stock_manager">GESTIONNAIRE STOCK</option>
-                  <option value="accountant">COMPTABLE / FINANCE</option>
-                </select>
+                {canSwitchRoles ? (
+                  <select
+                    value={activeRole.id}
+                    onChange={(e) => {
+                      const nextRoleId = e.target.value;
+                      setSimulatedRole(nextRoleId === actualRole.id ? null : nextRoleId);
+                      const nextMeta = rbacRoles.find((r) => r.id === nextRoleId);
+                      showToast(
+                        nextRoleId === actualRole.id
+                          ? `Retour au rôle ${actualRole.name}.`
+                          : `Aperçu actif : rôle « ${nextMeta?.name || nextRoleId} ».`,
+                        'info'
+                      );
+                    }}
+                    aria-label="Prévisualiser un rôle actif"
+                    className="w-full min-h-[38px] bg-[#080d1a] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-amber-300 focus:outline-none"
+                  >
+                    {rbacRoles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="w-full px-2.5 py-1.5 rounded-lg bg-blue-500/10 border border-blue-500/30 text-xs font-bold text-blue-300">
+                    {activeRole.name}
+                  </div>
+                )}
               </div>
 
               {/* Sélecteur Mode Couleur Mobile */}
@@ -714,9 +788,9 @@ export default function ProfessionalLayout() {
                 </div>
               </div>
 
-              {/* All ERP Modules */}
+              {/* Allowed ERP Modules */}
               <div className="space-y-1">
-                {navItems.map((item) => {
+                {allowedNavItems.map((item) => {
                   const isActive = activeTab === item.id;
                   const Icon = item.icon;
                   const locked = !isTabUnlocked(item.id);
@@ -770,7 +844,7 @@ export default function ProfessionalLayout() {
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-800/80 shrink-0">
               {!sidebarCollapsed && (
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 truncate">
-                  Modules ERP ({navItems.length})
+                  Modules ERP ({allowedNavItems.length})
                 </span>
               )}
               <button
@@ -795,7 +869,7 @@ export default function ProfessionalLayout() {
             </div>
 
             <nav className="flex-1 overflow-y-auto p-2 space-y-1">
-              {navItems.map((item) => {
+              {allowedNavItems.map((item) => {
                 const isActive = activeTab === item.id;
                 const Icon = item.icon;
                 const locked = !isTabUnlocked(item.id);
@@ -901,6 +975,18 @@ export default function ProfessionalLayout() {
           }
         >
           {(() => {
+            if (!hasPermission(activeTab as RbacResourceId, 'view')) {
+              return (
+                <AccessDeniedGate
+                  resourceId={activeTab as RbacResourceId}
+                  roleName={activeRole.name}
+                  isSimulating={Boolean(simulatedRoleId)}
+                  onExitSimulation={() => setSimulatedRole(null)}
+                  onGoHome={() => setActiveTab(firstAllowedTab)}
+                />
+              );
+            }
+
             const moduleId = TAB_TO_MODULE_ID[activeTab];
             if (moduleId && !isTabUnlocked(activeTab)) {
               return (
@@ -931,6 +1017,7 @@ export default function ProfessionalLayout() {
             if (activeTab === 'reports') return <ReportsCenter />;
             if (activeTab === 'hr') return <HrAndCommissions />;
             if (activeTab === 'saas_admin') return <SaasBackoffice />;
+            if (activeTab === 'access_control') return <AccessControlCenter />;
             if (activeTab === 'modules') {
               return (
                 <ModulesAndSubscriptions
@@ -939,7 +1026,9 @@ export default function ProfessionalLayout() {
                 />
               );
             }
-            if (activeTab === 'settings') return <Settings />;
+            if (activeTab === 'settings') {
+              return <Settings onOpenAccessControl={() => setActiveTab('access_control')} />;
+            }
             return null;
           })()}
         </Suspense>
@@ -960,18 +1049,29 @@ export default function ProfessionalLayout() {
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
+            const forbidden = !hasPermission(tab.id as RbacResourceId, 'view');
             const locked = !isTabUnlocked(tab.id);
             return (
               <button
                 key={tab.id}
                 onClick={() => selectTab(tab.id)}
                 className={`relative flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold transition-colors cursor-pointer ${
-                  isActive ? 'text-blue-400' : locked ? 'text-slate-500' : 'text-slate-400 hover:text-slate-200'
+                  isActive
+                    ? 'text-blue-400'
+                    : forbidden
+                    ? 'text-slate-600'
+                    : locked
+                    ? 'text-slate-500'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Icon size={19} />
                 <span className="truncate max-w-[60px]">{tab.label}</span>
-                {locked ? (
+                {forbidden ? (
+                  <span className="absolute top-1.5 right-3 text-rose-400">
+                    <ShieldOff size={11} />
+                  </span>
+                ) : locked ? (
                   <span className="absolute top-1.5 right-3 text-amber-400">
                     <Lock size={11} />
                   </span>

@@ -22,6 +22,14 @@ import {
   updateErpRecord,
   upsertErpRecord,
 } from './src/db/queries.ts';
+import {
+  createDefaultRbacConfig,
+  normalizeRbacConfig,
+  roleHasPermission,
+  type RbacConfigState,
+  type RbacActionId,
+  type RbacResourceId,
+} from './src/lib/rbacCatalog.ts';
 
 dotenv.config();
 
@@ -40,50 +48,11 @@ interface AuthCredentialsStore {
   users: Record<string, StoredCredentialRecord>;
 }
 
-const ROLE_META: Record<
-  string,
-  { uid: string; email: string; displayName: string; siteId: string; siteName: string }
-> = {
-  super_admin: {
-    uid: 'USR-ADMIN-01',
-    email: 'admin@shekinah-pharma.cd',
-    displayName: 'Architecte Système',
-    siteId: 'site1',
-    siteName: 'Pharmacie Centrale (Kinshasa)',
-  },
-  pharmacist: {
-    uid: 'USR-PHARM-01',
-    email: 'pharmacien.titulaire@shekinah-pharma.cd',
-    displayName: 'Dr. Ilunga Mwamba',
-    siteId: 'site1',
-    siteName: 'Pharmacie Centrale (Kinshasa)',
-  },
-  cashier: {
-    uid: 'USR-CASH-01',
-    email: 'caisse.jour@shekinah-pharma.cd',
-    displayName: 'Aline Kabila',
-    siteId: 'site1',
-    siteName: 'Pharmacie Centrale (Kinshasa)',
-  },
-  stock_manager: {
-    uid: 'USR-STOCK-01',
-    email: 'logistique@shekinah-pharma.cd',
-    displayName: 'Marc Tshisekedi',
-    siteId: 'site1',
-    siteName: 'Dépôt Central Lubumbashi',
-  },
-  accountant: {
-    uid: 'USR-ACCT-01',
-    email: 'finance@shekinah-pharma.cd',
-    displayName: 'Claire Mutombo',
-    siteId: 'site1',
-    siteName: 'Direction Financière',
-  },
-};
-
 const VALID_SITE_OR_COLLECTION_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_USERNAME_RE = /^[a-z0-9._-]{2,64}$/;
 
 let memoryCredentialsStore: AuthCredentialsStore = { users: {} };
+let memoryRbacConfig: RbacConfigState = createDefaultRbacConfig();
 
 function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -149,8 +118,126 @@ async function saveCredentialsStore(store: AuthCredentialsStore, updatedBy: stri
   }
 }
 
+async function loadRbacConfig(): Promise<RbacConfigState> {
+  try {
+    const rows = await db
+      .select()
+      .from(appSettings)
+      .where(eq(appSettings.id, 'rbac_config'))
+      .limit(1);
+    if (rows[0]?.payload && typeof rows[0].payload === 'object') {
+      const normalized = normalizeRbacConfig(rows[0].payload);
+      memoryRbacConfig = normalized;
+      return normalized;
+    }
+  } catch {
+    // Fall back to in-memory RBAC config when DB is offline
+  }
+  return memoryRbacConfig;
+}
+
+async function saveRbacConfig(config: RbacConfigState, updatedBy: string): Promise<RbacConfigState> {
+  const normalized = normalizeRbacConfig({
+    ...config,
+    updatedAt: new Date().toISOString(),
+    updatedBy,
+  });
+  memoryRbacConfig = normalized;
+  try {
+    await db
+      .insert(appSettings)
+      .values({
+        id: 'rbac_config',
+        payload: normalized as unknown as Record<string, unknown>,
+        updatedBy,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: appSettings.id,
+        set: {
+          payload: normalized as unknown as Record<string, unknown>,
+          updatedBy,
+          updatedAt: new Date(),
+        },
+      });
+  } catch (err) {
+    console.warn('RBAC persistence to PostgreSQL deferred:', err);
+  }
+  return normalized;
+}
+
 function getEnvAdminPasscode(): string {
   return String(process.env.ERP_ADMIN_PASSCODE || '').trim();
+}
+
+function attachHasPasswordFlags(config: RbacConfigState, creds: AuthCredentialsStore): RbacConfigState {
+  const envPasscodeSet = getEnvAdminPasscode().length > 0;
+  return {
+    ...config,
+    users: config.users.map((u) => ({
+      ...u,
+      hasPassword:
+        (u.username === 'admin' && envPasscodeSet) ||
+        Boolean(creds.users?.[u.username]?.passwordHash),
+    })),
+  };
+}
+
+function normalizeRoleIdInput(rawRole: string, rbac: RbacConfigState): string {
+  const clean = String(rawRole || '').trim();
+  if (rbac.roles.some((r) => r.id === clean)) return clean;
+  const byName = rbac.roles.find((r) => r.name.toLowerCase() === clean.toLowerCase());
+  if (byName) return byName.id;
+  const legacyMap: Record<string, string> = {
+    'super admin': 'super_admin',
+    owner: 'super_admin',
+    admin: 'super_admin',
+    'pharmacien titulaire': 'pharmacist',
+    'caissier comptoir': 'cashier',
+    'gestionnaire stock': 'stock_manager',
+    comptable: 'accountant',
+    'préparateur / assistant': 'assistant_pharmacist',
+  };
+  const mapped = legacyMap[clean.toLowerCase()];
+  if (mapped && rbac.roles.some((r) => r.id === mapped)) return mapped;
+  return 'cashier';
+}
+
+async function callerHasPermission(
+  req: AuthRequest,
+  resource: RbacResourceId,
+  action: RbacActionId
+): Promise<boolean> {
+  if (!req.user) return false;
+  if (req.user.authMode === 'firebase') return true;
+  if (req.user.role === 'super_admin' || req.user.role === 'owner') return true;
+  const rbac = await loadRbacConfig();
+  const role = rbac.roles.find((r) => r.id === req.user?.role);
+  return roleHasPermission(role, resource, action);
+}
+
+function appendRbacAudit(
+  rbac: RbacConfigState,
+  req: AuthRequest,
+  category: 'USER' | 'ROLE' | 'PERMISSION' | 'SECURITY',
+  action: string,
+  target: string,
+  details?: string
+): RbacConfigState {
+  const entry = {
+    id: `rbac-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    actor: req.user?.name || req.user?.email || 'Administrateur',
+    actorRole: req.user?.role || (req.user?.authMode === 'firebase' ? 'super_admin' : 'operator'),
+    category,
+    action,
+    target,
+    details,
+  };
+  return {
+    ...rbac,
+    audit: [entry, ...(rbac.audit || [])].slice(0, 120),
+  };
 }
 
 async function startServer() {
@@ -191,6 +278,33 @@ async function startServer() {
     });
   });
 
+  // Public non-sensitive list of active roles for the login screen selector
+  app.get('/api/auth/public-roles', async (_req, res) => {
+    try {
+      const rbac = await loadRbacConfig();
+      res.json({
+        ok: true,
+        roles: rbac.roles.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          color: r.color,
+        })),
+      });
+    } catch {
+      const defaults = createDefaultRbacConfig();
+      res.json({
+        ok: true,
+        roles: defaults.roles.map((r) => ({
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          color: r.color,
+        })),
+      });
+    }
+  });
+
   // Check whether first-run admin password setup is required
   app.get('/api/auth/bootstrap-status', async (_req, res) => {
     const envPasscode = getEnvAdminPasscode();
@@ -202,7 +316,7 @@ async function startServer() {
     res.json({ requiresSetup: !hasAdmin, envPasscodeConfigured: false });
   });
 
-  // One-time atomic first-run admin setup (locks immediately once claimed or when env passcode is set)
+  // One-time atomic first-run admin setup
   app.post('/api/auth/bootstrap-admin', async (req, res) => {
     try {
       const envPasscode = getEnvAdminPasscode();
@@ -227,8 +341,8 @@ async function startServer() {
         });
       }
 
-      const meta = ROLE_META.super_admin;
-      const resolvedName = String(displayName || meta.displayName).trim() || meta.displayName;
+      const resolvedName = String(displayName || 'Architecte Système').trim() || 'Architecte Système';
+      const email = 'admin@shekinah-pharma.cd';
       const passwordHash = hashPasswordScrypt(cleanPass);
 
       const nextStore: AuthCredentialsStore = {
@@ -239,9 +353,9 @@ async function startServer() {
             passwordHash,
             role: 'super_admin',
             displayName: resolvedName,
-            email: meta.email,
-            siteId: meta.siteId,
-            siteName: meta.siteName,
+            email,
+            siteId: 'site1',
+            siteName: 'Pharmacie Centrale (Kinshasa)',
             updatedAt: new Date().toISOString(),
           },
         },
@@ -251,14 +365,14 @@ async function startServer() {
 
       const resolvedUid = 'LOCAL-admin-super_admin';
       try {
-        await getOrCreateUser(resolvedUid, meta.email, resolvedName);
+        await getOrCreateUser(resolvedUid, email, resolvedName);
       } catch {
         // Non-blocking in offline mode
       }
 
       const token = signLocalSessionToken({
         uid: resolvedUid,
-        email: meta.email,
+        email,
         name: resolvedName,
         role: 'super_admin',
         authMode: 'local',
@@ -269,11 +383,11 @@ async function startServer() {
         token,
         user: {
           uid: resolvedUid,
-          email: meta.email,
+          email,
           displayName: resolvedName,
           role: 'super_admin',
-          siteId: meta.siteId,
-          siteName: meta.siteName,
+          siteId: 'site1',
+          siteName: 'Pharmacie Centrale (Kinshasa)',
           authMode: 'local',
         },
       });
@@ -283,11 +397,10 @@ async function startServer() {
     }
   });
 
-  // Server-verified workstation login (no client-side secrets, no unauthenticated bypass)
+  // Server-verified workstation login honoring RBAC roles & active status
   app.post('/api/auth/local-login', async (req, res) => {
     try {
-      const { username, password, role = 'super_admin', displayName, siteId, siteName, email } =
-        req.body || {};
+      const { username, password } = req.body || {};
       const cleanUser = String(username || '').trim();
       const userKey = cleanUser.toLowerCase();
       const cleanPass = String(password || '').trim();
@@ -297,19 +410,21 @@ async function startServer() {
       }
 
       const envPasscode = getEnvAdminPasscode();
-      const store = await loadCredentialsStore();
+      const [store, rbac] = await Promise.all([loadCredentialsStore(), loadRbacConfig()]);
       const storedRecord = store.users?.[userKey];
+      const rbacUser = rbac.users.find((u) => u.username === userKey);
+
+      if (rbacUser && !rbacUser.active && userKey !== 'admin') {
+        return res.status(403).json({
+          error: 'Ce compte utilisateur est suspendu. Contactez le Super Admin.',
+        });
+      }
 
       let authenticated = false;
-      let effectiveRole = String(role || 'super_admin');
-
       if (userKey === 'admin' && envPasscode.length > 0) {
         authenticated = constantTimeCompareSecret(cleanPass, envPasscode);
       } else if (storedRecord?.passwordHash) {
         authenticated = verifyPasswordScrypt(cleanPass, storedRecord.passwordHash);
-        if (storedRecord.role && ROLE_META[storedRecord.role]) {
-          effectiveRole = storedRecord.role;
-        }
       }
 
       if (!authenticated) {
@@ -324,13 +439,37 @@ async function startServer() {
         });
       }
 
-      const meta = ROLE_META[effectiveRole] || ROLE_META.super_admin;
-      const resolvedUid = `LOCAL-${userKey.replace(/[^a-z0-9_-]/g, '_')}-${effectiveRole}`;
-      const resolvedEmail = email || storedRecord?.email || meta.email;
+      const effectiveRoleId =
+        userKey === 'admin'
+          ? 'super_admin'
+          : rbacUser?.roleId || normalizeRoleIdInput(storedRecord?.role || 'cashier', rbac);
+
+      const resolvedRole =
+        rbac.roles.find((r) => r.id === effectiveRoleId) ||
+        rbac.roles.find((r) => r.id === 'cashier') ||
+        rbac.roles[0];
+
+      const resolvedUid = `LOCAL-${userKey.replace(/[^a-z0-9_-]/g, '_')}-${resolvedRole.id}`;
+      const resolvedEmail =
+        rbacUser?.email || storedRecord?.email || `${userKey}@shekinah-pharma.cd`;
       const resolvedName =
-        displayName ||
+        rbacUser?.fullName ||
         storedRecord?.displayName ||
-        (userKey === 'admin' ? meta.displayName : cleanUser);
+        (userKey === 'admin' ? 'Architecte Système' : cleanUser);
+      const resolvedSiteId = rbacUser?.siteId || storedRecord?.siteId || 'site1';
+      const resolvedSiteName =
+        rbacUser?.siteName || storedRecord?.siteName || 'Pharmacie Centrale (Kinshasa)';
+
+      // Record last login timestamp (non-blocking)
+      if (rbacUser) {
+        const nextRbac: RbacConfigState = {
+          ...rbac,
+          users: rbac.users.map((u) =>
+            u.username === userKey ? { ...u, lastLoginAt: new Date().toISOString() } : u
+          ),
+        };
+        saveRbacConfig(nextRbac, userKey).catch(() => {});
+      }
 
       try {
         await getOrCreateUser(resolvedUid, resolvedEmail, resolvedName);
@@ -342,7 +481,7 @@ async function startServer() {
         uid: resolvedUid,
         email: resolvedEmail,
         name: resolvedName,
-        role: effectiveRole,
+        role: resolvedRole.id,
         authMode: 'local',
       });
 
@@ -351,11 +490,13 @@ async function startServer() {
         token,
         user: {
           uid: resolvedUid,
+          username: userKey,
           email: resolvedEmail,
           displayName: resolvedName,
-          role: effectiveRole,
-          siteId: siteId || storedRecord?.siteId || meta.siteId,
-          siteName: siteName || storedRecord?.siteName || meta.siteName,
+          role: resolvedRole.id,
+          roleTitle: resolvedRole.name.toUpperCase(),
+          siteId: resolvedSiteId,
+          siteName: resolvedSiteName,
           authMode: 'local',
         },
       });
@@ -365,21 +506,27 @@ async function startServer() {
     }
   });
 
-  // Authenticated role switch for an active local session
+  // Privileged role preview switch (restricted strictly to Super Admin / owner)
   app.post('/api/auth/switch-role', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const requestedRole = String(req.body?.role || 'super_admin');
-      if (!ROLE_META[requestedRole]) {
-        return res.status(400).json({ error: 'Rôle cible invalide.' });
-      }
       if (req.user?.authMode !== 'local') {
         return res.status(400).json({ error: 'Opération réservée aux sessions locales.' });
       }
-      const meta = ROLE_META[requestedRole];
+      const isSuperAdmin = req.user.role === 'super_admin' || req.user.role === 'owner';
+      if (!isSuperAdmin) {
+        return res.status(403).json({
+          error: 'Seul le Super Admin peut simuler un autre rôle.',
+        });
+      }
+      const rbac = await loadRbacConfig();
+      const requestedRole = String(req.body?.role || 'super_admin');
+      if (!rbac.roles.some((r) => r.id === requestedRole)) {
+        return res.status(400).json({ error: 'Rôle cible invalide.' });
+      }
       const token = signLocalSessionToken({
         uid: req.user.uid,
-        email: req.user.email || meta.email,
-        name: req.user.name || meta.displayName,
+        email: req.user.email,
+        name: req.user.name,
         role: requestedRole,
         authMode: 'local',
       });
@@ -389,51 +536,232 @@ async function startServer() {
     }
   });
 
-  // Authenticated admin endpoint to provision/update collaborator credentials (hashed with scrypt)
-  app.post('/api/auth/provision-user', requireAuth, async (req: AuthRequest, res) => {
+  // =========================================================================
+  // RBAC: Users, Roles & Access Matrix Endpoints
+  // =========================================================================
+  app.get('/api/rbac/config', requireAuth, async (_req: AuthRequest, res) => {
     try {
-      const callerRole = req.user?.role;
-      const isPrivileged =
-        req.user?.authMode === 'firebase' ||
-        callerRole === 'super_admin' ||
-        callerRole === 'owner';
-      if (!isPrivileged) {
-        return res.status(403).json({
-          error: 'Seul le Super Admin peut définir ou modifier les accès utilisateurs.',
-        });
+      const [rbac, creds] = await Promise.all([loadRbacConfig(), loadCredentialsStore()]);
+      res.json({ ok: true, data: attachHasPasswordFlags(rbac, creds) });
+    } catch (error: any) {
+      console.error('GET /api/rbac/config failed:', error);
+      res.status(500).json({ error: error.message || 'Impossible de charger la configuration RBAC.' });
+    }
+  });
+
+  app.put('/api/rbac/roles', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const allowed = await callerHasPermission(req, 'access_control', 'edit');
+      if (!allowed) {
+        return res.status(403).json({ error: 'Accès refusé : droit de gestion des rôles requis.' });
+      }
+      const { roles, auditAction, auditTarget, auditDetails } = req.body || {};
+      if (!Array.isArray(roles) || roles.length === 0) {
+        return res.status(400).json({ error: 'Liste de rôles invalide.' });
       }
 
-      const { username, password, role = 'cashier', displayName, siteName } = req.body || {};
-      const cleanUser = String(username || '').trim().toLowerCase();
-      const cleanPass = String(password || '').trim();
-      if (cleanUser.length < 2 || cleanPass.length < 4) {
+      const [current, creds] = await Promise.all([loadRbacConfig(), loadCredentialsStore()]);
+      let nextConfig: RbacConfigState = normalizeRbacConfig({
+        ...current,
+        roles,
+      });
+
+      if (auditAction) {
+        nextConfig = appendRbacAudit(
+          nextConfig,
+          req,
+          auditAction.includes('Permission') || auditAction.includes('Accès') ? 'PERMISSION' : 'ROLE',
+          String(auditAction),
+          String(auditTarget || 'Rôles ERP'),
+          auditDetails ? String(auditDetails) : undefined
+        );
+      }
+
+      const saved = await saveRbacConfig(nextConfig, req.user?.email || req.user?.name || 'admin');
+      res.json({ ok: true, data: attachHasPasswordFlags(saved, creds) });
+    } catch (error: any) {
+      console.error('PUT /api/rbac/roles failed:', error);
+      res.status(500).json({ error: error.message || 'Erreur lors de la sauvegarde des rôles.' });
+    }
+  });
+
+  app.put('/api/rbac/users', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const allowed = await callerHasPermission(req, 'access_control', 'edit');
+      if (!allowed) {
+        return res.status(403).json({ error: 'Accès refusé : droit de gestion des utilisateurs requis.' });
+      }
+      const { users, auditAction, auditTarget, auditDetails } = req.body || {};
+      if (!Array.isArray(users) || users.length === 0) {
+        return res.status(400).json({ error: 'Liste d’utilisateurs invalide.' });
+      }
+
+      const [current, creds] = await Promise.all([loadRbacConfig(), loadCredentialsStore()]);
+      // Strip any accidental password fields before saving metadata
+      const sanitizedUsers = users.map((u: Record<string, unknown>) => {
+        const copy = { ...u };
+        delete copy.password;
+        delete copy.passwordHash;
+        delete copy.pin;
+        return copy;
+      });
+
+      let nextConfig: RbacConfigState = normalizeRbacConfig({
+        ...current,
+        users: sanitizedUsers,
+      });
+
+      // Keep credential store role metadata synchronized
+      let credsChanged = false;
+      const nextCredsUsers = { ...creds.users };
+      for (const u of nextConfig.users) {
+        if (nextCredsUsers[u.username]) {
+          nextCredsUsers[u.username] = {
+            ...nextCredsUsers[u.username],
+            role: u.roleId,
+            displayName: u.fullName,
+            email: u.email,
+            siteId: u.siteId,
+            siteName: u.siteName,
+          };
+          credsChanged = true;
+        }
+      }
+      if (credsChanged) {
+        await saveCredentialsStore({ users: nextCredsUsers }, req.user?.email || 'admin');
+      }
+
+      if (auditAction) {
+        nextConfig = appendRbacAudit(
+          nextConfig,
+          req,
+          'USER',
+          String(auditAction),
+          String(auditTarget || 'Utilisateurs ERP'),
+          auditDetails ? String(auditDetails) : undefined
+        );
+      }
+
+      const saved = await saveRbacConfig(nextConfig, req.user?.email || req.user?.name || 'admin');
+      res.json({
+        ok: true,
+        data: attachHasPasswordFlags(saved, credsChanged ? { users: nextCredsUsers } : creds),
+      });
+    } catch (error: any) {
+      console.error('PUT /api/rbac/users failed:', error);
+      res.status(500).json({ error: error.message || 'Erreur lors de la sauvegarde des utilisateurs.' });
+    }
+  });
+
+  app.post('/api/rbac/users/:username/password', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const allowed = await callerHasPermission(req, 'access_control', 'edit');
+      if (!allowed) {
+        return res.status(403).json({ error: 'Accès refusé : droit de réinitialisation requis.' });
+      }
+      const cleanUser = String(req.params.username || '').trim().toLowerCase();
+      const cleanPass = String(req.body?.password || '').trim();
+      if (!VALID_USERNAME_RE.test(cleanUser) || cleanPass.length < 4) {
         return res.status(400).json({
-          error: 'Identifiant (>= 2 car.) et code/mot de passe (>= 4 car.) requis.',
+          error: 'Identifiant invalide ou mot de passe trop court (minimum 4 caractères).',
         });
       }
 
-      const roleMap: Record<string, string> = {
-        'Super Admin': 'super_admin',
-        'Pharmacien Titulaire': 'pharmacist',
-        'Caissier Comptoir': 'cashier',
-        'Gestionnaire Stock': 'stock_manager',
-        Comptable: 'accountant',
-      };
-      const resolvedRole = ROLE_META[role] ? role : roleMap[role] || 'cashier';
-      const meta = ROLE_META[resolvedRole] || ROLE_META.cashier;
+      const [store, rbac] = await Promise.all([loadCredentialsStore(), loadRbacConfig()]);
+      const rbacUser = rbac.users.find((u) => u.username === cleanUser);
+      const resolvedRole = normalizeRoleIdInput(
+        String(req.body?.roleId || req.body?.role || rbacUser?.roleId || 'cashier'),
+        rbac
+      );
 
-      const store = await loadCredentialsStore();
       const nextStore: AuthCredentialsStore = {
         users: {
           ...store.users,
           [cleanUser]: {
             username: cleanUser,
             passwordHash: hashPasswordScrypt(cleanPass),
-            role: resolvedRole,
+            role: cleanUser === 'admin' ? 'super_admin' : resolvedRole,
+            displayName: String(req.body?.displayName || rbacUser?.fullName || cleanUser).trim(),
+            email: rbacUser?.email || `${cleanUser}@shekinah-pharma.cd`,
+            siteId: rbacUser?.siteId || 'site1',
+            siteName: String(req.body?.siteName || rbacUser?.siteName || 'Pharmacie Centrale (Kinshasa)').trim(),
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      };
+
+      await saveCredentialsStore(nextStore, req.user?.email || 'admin');
+      const nextRbac = appendRbacAudit(
+        rbac,
+        req,
+        'SECURITY',
+        'Mot de passe défini / réinitialisé',
+        `@${cleanUser}`,
+        'Mot de passe chiffré (scrypt) mis à jour côté serveur.'
+      );
+      const saved = await saveRbacConfig(nextRbac, req.user?.email || 'admin');
+      res.json({ ok: true, username: cleanUser, data: attachHasPasswordFlags(saved, nextStore) });
+    } catch (error: any) {
+      console.error('POST /api/rbac/users/:username/password failed:', error);
+      res.status(500).json({ error: error.message || 'Impossible de mettre à jour le mot de passe.' });
+    }
+  });
+
+  app.delete('/api/rbac/users/:username/credentials', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const allowed = await callerHasPermission(req, 'access_control', 'delete');
+      if (!allowed) {
+        return res.status(403).json({ error: 'Accès refusé.' });
+      }
+      const cleanUser = String(req.params.username || '').trim().toLowerCase();
+      if (cleanUser === 'admin') {
+        return res.status(400).json({ error: 'Le compte Super Admin principal ne peut pas être révoqué.' });
+      }
+      const store = await loadCredentialsStore();
+      if (store.users?.[cleanUser]) {
+        const nextUsers = { ...store.users };
+        delete nextUsers[cleanUser];
+        await saveCredentialsStore({ users: nextUsers }, req.user?.email || 'admin');
+      }
+      res.json({ ok: true, username: cleanUser });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Erreur de révocation.' });
+    }
+  });
+
+  // Backward-compatible authenticated admin endpoint to provision/update collaborator credentials
+  app.post('/api/auth/provision-user', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const allowed = await callerHasPermission(req, 'access_control', 'edit');
+      if (!allowed) {
+        return res.status(403).json({
+          error: 'Seul un administrateur autorisé peut définir ou modifier les accès utilisateurs.',
+        });
+      }
+
+      const { username, password, role = 'cashier', displayName, siteName } = req.body || {};
+      const cleanUser = String(username || '').trim().toLowerCase();
+      const cleanPass = String(password || '').trim();
+      if (!VALID_USERNAME_RE.test(cleanUser) || cleanPass.length < 4) {
+        return res.status(400).json({
+          error: 'Identifiant (>= 2 car.) et code/mot de passe (>= 4 car.) requis.',
+        });
+      }
+
+      const [store, rbac] = await Promise.all([loadCredentialsStore(), loadRbacConfig()]);
+      const resolvedRole = normalizeRoleIdInput(String(role), rbac);
+
+      const nextStore: AuthCredentialsStore = {
+        users: {
+          ...store.users,
+          [cleanUser]: {
+            username: cleanUser,
+            passwordHash: hashPasswordScrypt(cleanPass),
+            role: cleanUser === 'admin' ? 'super_admin' : resolvedRole,
             displayName: String(displayName || cleanUser).trim(),
-            email: meta.email,
-            siteId: meta.siteId,
-            siteName: String(siteName || meta.siteName).trim(),
+            email: `${cleanUser}@shekinah-pharma.cd`,
+            siteId: 'site1',
+            siteName: String(siteName || 'Pharmacie Centrale (Kinshasa)').trim(),
             updatedAt: new Date().toISOString(),
           },
         },
@@ -622,7 +950,7 @@ async function startServer() {
     }
   });
 
-  // Return JSON 404 for unknown API endpoints instead of falling through to SPA HTML
+  // Return JSON 404 for unknown API endpoints
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
   });
