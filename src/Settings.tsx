@@ -35,20 +35,29 @@ import {
   Moon,
   PanelLeft,
   PanelTop,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuth } from './AuthContext';
+import { useRbac } from './RbacContext';
 import { useToast } from './ToastContext';
 import { useTheme, THEME_OPTIONS } from './ThemeContext';
 import { OperationType, handleFirestoreError, formatReadableError } from './firestoreUtils';
 import { getBackendAuthToken } from './lib/erpDb';
 import { downloadAllExcelTemplatesWorkbook, IMPORT_ENTITY_ORDER } from './lib/excelImport';
 import ExcelImportModal from './components/ExcelImportModal';
+import ArchitectResetPanel from './components/ArchitectResetPanel';
 
 export default function Settings({ onOpenAccessControl }: { onOpenAccessControl?: () => void }) {
   const { authReady, firebaseUser, currentUser } = useAuth();
+  const { actualRole } = useRbac();
   const { showToast, confirmAction } = useToast();
   const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout } = useTheme();
-  const [activeSection, setActiveSection] = useState<'general' | 'sites' | 'currency' | 'printer' | 'users' | 'pharma' | 'database' | 'backup' | 'appearance'>('general');
+  const isArchitect =
+    actualRole?.id === 'super_admin' ||
+    actualRole?.id === 'owner' ||
+    currentUser?.role === 'super_admin' ||
+    currentUser?.authMode === 'google';
+  const [activeSection, setActiveSection] = useState<'general' | 'sites' | 'currency' | 'printer' | 'users' | 'pharma' | 'database' | 'backup' | 'appearance' | 'reset'>('general');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [dbTestResult, setDbTestResult] = useState<{ status: 'idle' | 'testing' | 'success' | 'error'; message: string; latency?: number }>({ status: 'idle', message: '' });
   const [migrationStatus, setMigrationStatus] = useState<'idle' | 'migrating' | 'done'>('idle');
@@ -845,6 +854,17 @@ export default function Settings({ onOpenAccessControl }: { onOpenAccessControl?
     { id: 'database', shortLabel: '7. SGBD', label: '7. Moteur de Données (SGBD)', icon: Database, desc: 'PostgreSQL / SQLite Local & Options Cloud' },
     { id: 'backup', shortLabel: '8. Backup', label: '8. Sauvegarde & Maintenance', icon: HardDrive, desc: 'Export JSON/CSV, Synchro En Ligne' },
     { id: 'appearance', shortLabel: '9. Couleurs', label: '9. Mode Couleur & Texte', icon: Palette, desc: 'Thèmes, Contraste & Lisibilité' },
+    ...(isArchitect
+      ? [
+          {
+            id: 'reset',
+            shortLabel: '10. Reset',
+            label: '10. Réinitialisation & États',
+            icon: RotateCcw,
+            desc: 'Architecte : État X ou Usine',
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -994,6 +1014,8 @@ export default function Settings({ onOpenAccessControl }: { onOpenAccessControl?
               {activeSection === 'pharma' && "Vigilance Pharmaceutique & Règles Métier (FEFO)"}
               {activeSection === 'database' && "Moteur de Base de Données & Architecture SGBD"}
               {activeSection === 'backup' && "Sauvegarde, Restauration & Continuité d'Activité"}
+              {activeSection === 'appearance' && "Mode Couleur, Contraste & Disposition"}
+              {activeSection === 'reset' && "Réinitialisation Système & Points de Restauration (Architecte)"}
             </h1>
           </div>
 
@@ -3305,6 +3327,11 @@ CREATE TABLE IF NOT EXISTS sales (
               </div>
             </div>
           </div>
+        )}
+
+        {/* 10. RÉINITIALISATION & ÉTATS (ARCHITECTE UNIQUEMENT) */}
+        {activeSection === 'reset' && isArchitect && (
+          <ArchitectResetPanel />
         )}
 
       </main>

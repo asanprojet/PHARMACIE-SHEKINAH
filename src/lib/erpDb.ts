@@ -13,6 +13,7 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
+import { enqueueSyncOp } from './syncQueue';
 
 export type ActiveDbEngine =
   | 'postgres_local'
@@ -33,9 +34,18 @@ export interface CollectionQueryOptions {
 }
 
 type TokenProvider = () => Promise<string | null>;
+type ScopeFilterFn = (items: any[], collectionName: string) => any[];
+type OwnerProviderFn = () => {
+  uid: string;
+  username: string;
+  displayName: string;
+  roleId: string;
+} | null;
 
 let registeredTokenProvider: TokenProvider | null = null;
 let registeredHasFirebaseSession: () => boolean = () => Boolean(auth.currentUser);
+let registeredScopeFilter: ScopeFilterFn | null = null;
+let registeredOwnerProvider: OwnerProviderFn | null = null;
 
 export const registerErpAuthBridge = (
   getToken: TokenProvider,
@@ -43,6 +53,40 @@ export const registerErpAuthBridge = (
 ) => {
   registeredTokenProvider = getToken;
   registeredHasFirebaseSession = hasFirebaseSessionFn;
+};
+
+export const registerErpScopeHooks = (
+  filterFn: ScopeFilterFn,
+  ownerFn: OwnerProviderFn
+) => {
+  registeredScopeFilter = filterFn;
+  registeredOwnerProvider = ownerFn;
+};
+
+const applyScopeFilter = (items: any[], collectionName: string): any[] => {
+  if (!registeredScopeFilter || !Array.isArray(items)) return items;
+  try {
+    return registeredScopeFilter(items, collectionName);
+  } catch {
+    return items;
+  }
+};
+
+const applyOwnerStamp = (payload: Record<string, any>): Record<string, any> => {
+  if (!registeredOwnerProvider) return payload;
+  try {
+    const owner = registeredOwnerProvider();
+    if (!owner) return payload;
+    return {
+      ...payload,
+      createdByUid: payload.createdByUid || owner.uid,
+      createdByUsername: payload.createdByUsername || owner.username,
+      createdByName: payload.createdByName || owner.displayName,
+      createdByRole: payload.createdByRole || owner.roleId,
+    };
+  } catch {
+    return payload;
+  }
 };
 
 export const hasFirebaseSession = (): boolean => {
@@ -402,7 +446,7 @@ export const subscribeCollection = (
           id: d.id,
         }));
         await writeLocalCollection(siteId, collectionName, items);
-        if (!disposed) onData(items);
+        if (!disposed) onData(applyScopeFilter(items, collectionName));
       },
       (err) => {
         if (!disposed) onError?.(err);
@@ -419,10 +463,10 @@ export const subscribeCollection = (
   // 2. Local-first (PostgreSQL Local, SQLite Local, or Cloud SQL PostgreSQL)
   const bootstrap = async () => {
     try {
-      // Emit cached local items immediately for instant UI responsiveness
+      // Emit cached local items immediately for instant UI responsiveness (scope-filtered)
       const cached = await readLocalCollection(siteId, collectionName);
       if (!disposed) {
-        onData(sortAndSlice(cached, options));
+        onData(sortAndSlice(applyScopeFilter(cached, collectionName), options));
       }
 
       // If PostgreSQL Local or Cloud SQL PostgreSQL is active, sync with backend SQL table
@@ -432,7 +476,7 @@ export const subscribeCollection = (
           if (Array.isArray(res?.items)) {
             await writeLocalCollection(siteId, collectionName, res.items);
             if (!disposed) {
-              onData(sortAndSlice(res.items, options));
+              onData(sortAndSlice(applyScopeFilter(res.items, collectionName), options));
             }
           }
         } catch (pgErr: any) {
@@ -476,7 +520,7 @@ export const subscribeCollection = (
                 const mergedList = Array.from(mergedMap.values());
                 await writeLocalCollection(siteId, collectionName, mergedList);
                 if (!disposed) {
-                  onData(sortAndSlice(mergedList, options));
+                  onData(sortAndSlice(applyScopeFilter(mergedList, collectionName), options));
                 }
               }
             },
@@ -530,12 +574,12 @@ export const setErpDoc = async (
 ): Promise<void> => {
   const cfg = getErpDbConfig();
   const nowIso = new Date().toISOString();
-  const cleanPayload = {
+  const cleanPayload = applyOwnerStamp({
     ...normalizeValue(data),
     id: docId,
     createdAt: normalizeValue(data.createdAt) || nowIso,
     updatedAt: nowIso,
-  };
+  });
 
   if (cfg.activeEngine === 'firestore_hybrid') {
     if (!hasFirebaseSession()) {
@@ -557,30 +601,43 @@ export const setErpDoc = async (
   await notifyLocalListeners(siteId, collectionName);
 
   // 2. Persist to PostgreSQL backend if active or configured as sync target
-  if (shouldUseBackendPg(cfg)) {
-    await pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}${merge ? '?merge=true' : ''}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(finalItem),
-      }
-    );
-  } else if (shouldMirrorToBackendPg(cfg)) {
-    pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}${merge ? '?merge=true' : ''}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(finalItem),
-      }
-    ).catch((err) => console.warn('Synchro Cloud SQL différée:', err));
+  const needsPg = shouldUseBackendPg(cfg) || shouldMirrorToBackendPg(cfg);
+  const needsCloud = shouldMirrorToFirebase(cfg);
+  let pgSynced = !needsPg;
+
+  if (needsPg) {
+    try {
+      await pgRequest(
+        `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}${merge ? '?merge=true' : ''}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(finalItem),
+        }
+      );
+      pgSynced = true;
+    } catch (err) {
+      pgSynced = false;
+      console.warn('Écriture PostgreSQL mise en file hors-ligne:', err);
+    }
   }
 
-  // 3. Optional Firebase Inter-Site mirror
-  if (shouldMirrorToFirebase(cfg) && hasFirebaseSession()) {
-    const { id: _ignore, ...fsPayload } = finalItem;
-    setDoc(doc(db, 'sites', siteId, collectionName, docId), fsPayload, { merge: true }).catch((err) =>
-      console.warn('Synchro inter-sites Firebase différée:', err)
-    );
+  // 3. Enqueue durably in offline outbox (IndexedDB + server mirror if reachable)
+  if (!pgSynced || needsCloud) {
+    const op = await enqueueSyncOp({
+      siteId,
+      collectionName,
+      docId,
+      opType: merge ? 'MERGE' : 'SET',
+      payload: finalItem,
+      pgSynced,
+      cloudSynced: !needsCloud,
+    });
+    if (pgSynced && needsCloud) {
+      pgRequest('/api/sync/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ item: op }),
+      }).catch(() => {});
+    }
   }
 };
 
@@ -621,29 +678,43 @@ export const updateErpDoc = async (
   await notifyLocalListeners(siteId, collectionName);
 
   // 2. Persist to PostgreSQL backend
-  if (shouldUseBackendPg(cfg)) {
-    await pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(cleanPatch),
-      }
-    );
-  } else if (shouldMirrorToBackendPg(cfg)) {
-    pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(cleanPatch),
-      }
-    ).catch((err) => console.warn('Synchro Cloud SQL différée:', err));
+  const needsPg = shouldUseBackendPg(cfg) || shouldMirrorToBackendPg(cfg);
+  const needsCloud = shouldMirrorToFirebase(cfg);
+  let pgSynced = !needsPg;
+
+  if (needsPg) {
+    try {
+      await pgRequest(
+        `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(cleanPatch),
+        }
+      );
+      pgSynced = true;
+    } catch (err) {
+      pgSynced = false;
+      console.warn('Modification PostgreSQL mise en file hors-ligne:', err);
+    }
   }
 
-  // 3. Optional Firebase Inter-Site mirror
-  if (shouldMirrorToFirebase(cfg) && hasFirebaseSession()) {
-    setDoc(doc(db, 'sites', siteId, collectionName, docId), cleanPatch, { merge: true }).catch((err) =>
-      console.warn('Synchro inter-sites Firebase différée:', err)
-    );
+  // 3. Durable offline outbox enqueue
+  if (!pgSynced || needsCloud) {
+    const op = await enqueueSyncOp({
+      siteId,
+      collectionName,
+      docId,
+      opType: 'PATCH',
+      payload: cleanPatch,
+      pgSynced,
+      cloudSynced: !needsCloud,
+    });
+    if (pgSynced && needsCloud) {
+      pgRequest('/api/sync/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ item: op }),
+      }).catch(() => {});
+    }
   }
 };
 
@@ -678,35 +749,48 @@ export const incrementErpDocField = async (
   }
 
   // 2. Persist atomic increment in PostgreSQL
-  if (shouldUseBackendPg(cfg)) {
-    const res = await pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}/increment`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ field, delta }),
+  const needsPg = shouldUseBackendPg(cfg) || shouldMirrorToBackendPg(cfg);
+  const needsCloud = shouldMirrorToFirebase(cfg);
+  let pgSynced = !needsPg;
+
+  if (needsPg) {
+    try {
+      const res = await pgRequest(
+        `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}/increment`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ field, delta }),
+        }
+      );
+      if (res?.item) {
+        const latest = await readLocalCollection(siteId, collectionName);
+        await writeLocalCollection(siteId, collectionName, upsertInLocalList(latest, res.item));
+        await notifyLocalListeners(siteId, collectionName);
       }
-    );
-    if (res?.item) {
-      const latest = await readLocalCollection(siteId, collectionName);
-      await writeLocalCollection(siteId, collectionName, upsertInLocalList(latest, res.item));
-      await notifyLocalListeners(siteId, collectionName);
+      pgSynced = true;
+    } catch (err) {
+      pgSynced = false;
+      console.warn('Incrément PostgreSQL mis en file hors-ligne:', err);
     }
-  } else if (shouldMirrorToBackendPg(cfg)) {
-    pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}/increment`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ field, delta }),
-      }
-    ).catch((err) => console.warn('Synchro incrément Cloud SQL différée:', err));
   }
 
-  // 3. Optional Firebase Inter-Site mirror
-  if (shouldMirrorToFirebase(cfg) && hasFirebaseSession()) {
-    updateDoc(doc(db, 'sites', siteId, collectionName, docId), {
-      [field]: increment(delta),
-      updatedAt: new Date().toISOString(),
-    }).catch((err) => console.warn('Synchro incrément Firebase différée:', err));
+  // 3. Durable offline outbox enqueue
+  if (!pgSynced || needsCloud) {
+    const op = await enqueueSyncOp({
+      siteId,
+      collectionName,
+      docId,
+      opType: 'INCREMENT',
+      payload: { field, delta },
+      pgSynced,
+      cloudSynced: !needsCloud,
+    });
+    if (pgSynced && needsCloud) {
+      pgRequest('/api/sync/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ item: op }),
+      }).catch(() => {});
+    }
   }
 };
 
@@ -742,23 +826,40 @@ export const deleteErpDoc = async (
   await notifyLocalListeners(siteId, collectionName);
 
   // 2. Delete from PostgreSQL backend
-  if (shouldUseBackendPg(cfg)) {
-    await pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
-      { method: 'DELETE' }
-    );
-  } else if (shouldMirrorToBackendPg(cfg)) {
-    pgRequest(
-      `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
-      { method: 'DELETE' }
-    ).catch((err) => console.warn('Suppression Cloud SQL différée:', err));
+  const needsPg = shouldUseBackendPg(cfg) || shouldMirrorToBackendPg(cfg);
+  const needsCloud = shouldMirrorToFirebase(cfg);
+  let pgSynced = !needsPg;
+
+  if (needsPg) {
+    try {
+      await pgRequest(
+        `/api/db/sites/${encodeURIComponent(siteId)}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+        { method: 'DELETE' }
+      );
+      pgSynced = true;
+    } catch (err) {
+      pgSynced = false;
+      console.warn('Suppression PostgreSQL mise en file hors-ligne:', err);
+    }
   }
 
-  // 3. Optional Firebase Inter-Site mirror
-  if (shouldMirrorToFirebase(cfg) && hasFirebaseSession()) {
-    deleteDoc(doc(db, 'sites', siteId, collectionName, docId)).catch((err) =>
-      console.warn('Suppression inter-sites Firebase différée:', err)
-    );
+  // 3. Durable offline outbox enqueue
+  if (!pgSynced || needsCloud) {
+    const op = await enqueueSyncOp({
+      siteId,
+      collectionName,
+      docId,
+      opType: 'DELETE',
+      payload: {},
+      pgSynced,
+      cloudSynced: !needsCloud,
+    });
+    if (pgSynced && needsCloud) {
+      pgRequest('/api/sync/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ item: op }),
+      }).catch(() => {});
+    }
   }
 };
 
@@ -770,7 +871,8 @@ export const fetchCollectionOnce = async (
   if (cfg.activeEngine === 'firestore_hybrid') {
     if (!hasFirebaseSession()) return [];
     const snap = await getDocs(collection(db, 'sites', siteId, collectionName));
-    return snap.docs.map((d) => ({ ...normalizeValue(d.data()), id: d.id }));
+    const items = snap.docs.map((d) => ({ ...normalizeValue(d.data()), id: d.id }));
+    return applyScopeFilter(items, collectionName);
   }
   if (shouldUseBackendPg(cfg)) {
     try {
@@ -779,13 +881,13 @@ export const fetchCollectionOnce = async (
       );
       if (Array.isArray(res?.items)) {
         await writeLocalCollection(siteId, collectionName, res.items);
-        return res.items;
+        return applyScopeFilter(res.items, collectionName);
       }
     } catch {
       // fall back to IndexedDB cache
     }
   }
-  return await readLocalCollection(siteId, collectionName);
+  return applyScopeFilter(await readLocalCollection(siteId, collectionName), collectionName);
 };
 
 // =========================================================================
@@ -919,11 +1021,12 @@ export const saveErpSettingsPartial = async (
     (cfg.firebaseInterSiteSyncEnabled &&
       (cfg.onlineSyncTarget === 'cloud_sql_postgres' || cfg.onlineSyncTarget === 'both'));
 
+  let pgSynced = !shouldSyncPg;
   if (shouldSyncPg) {
     const token = await getBackendAuthToken();
     if (token) {
       try {
-        await fetch('/api/db/settings', {
+        const res = await fetch('/api/db/settings', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -931,9 +1034,13 @@ export const saveErpSettingsPartial = async (
           },
           body: JSON.stringify(merged),
         });
+        pgSynced = res.ok;
       } catch (err) {
-        console.warn('Sauvegarde PostgreSQL différée:', err);
+        pgSynced = false;
+        console.warn('Sauvegarde PostgreSQL settings mise en file hors-ligne:', err);
       }
+    } else {
+      pgSynced = false;
     }
   }
 
@@ -941,11 +1048,21 @@ export const saveErpSettingsPartial = async (
     cfg.activeEngine === 'firestore_hybrid' ||
     (cfg.firebaseInterSiteSyncEnabled && cfg.onlineSyncTarget !== 'cloud_sql_postgres');
 
-  if (shouldSyncFb && hasFirebaseSession()) {
-    try {
-      await setDoc(doc(db, 'settings', 'config'), merged, { merge: true });
-    } catch (err) {
-      console.warn('Synchronisation Firebase settings différée:', err);
+  if (!pgSynced || shouldSyncFb) {
+    const op = await enqueueSyncOp({
+      siteId: 'global',
+      collectionName: 'settings',
+      docId: 'config',
+      opType: 'SETTINGS',
+      payload: merged,
+      pgSynced,
+      cloudSynced: !shouldSyncFb,
+    });
+    if (pgSynced && shouldSyncFb) {
+      pgRequest('/api/sync/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ item: op }),
+      }).catch(() => {});
     }
   }
 

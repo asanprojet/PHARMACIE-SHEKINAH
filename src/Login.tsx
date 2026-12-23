@@ -68,6 +68,14 @@ export default function Login() {
     { id: 'accountant', label: 'Comptable / Auditeur', desc: 'Journaux comptables et bilans' },
   ]);
 
+  const [licenseSummary, setLicenseSummary] = useState<{
+    organizationName: string;
+    planName: string;
+    status: string;
+    validUntil: string;
+    daysRemaining: number;
+  } | null>(null);
+
   useEffect(() => {
     let active = true;
     fetch('/api/auth/public-roles')
@@ -85,6 +93,16 @@ export default function Login() {
       })
       .catch(() => {
         // Keep default fallback list
+      });
+    fetch('/api/auth/public-license-summary')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.license) {
+          setLicenseSummary(data.license);
+        }
+      })
+      .catch(() => {
+        // non-blocking
       });
     return () => {
       active = false;
@@ -292,6 +310,28 @@ export default function Login() {
             </p>
           </div>
 
+          {licenseSummary &&
+            (licenseSummary.status === 'expired' ||
+              licenseSummary.status === 'suspended' ||
+              licenseSummary.daysRemaining <= 14) && (
+              <div
+                className={`mb-4 p-3 rounded-xl border text-[11px] flex items-start gap-2 ${
+                  licenseSummary.status === 'expired' || licenseSummary.status === 'suspended'
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                }`}
+              >
+                <KeyRound size={15} className="shrink-0 mt-0.5" />
+                <span>
+                  {licenseSummary.status === 'expired'
+                    ? `La licence de ${licenseSummary.organizationName} est expirée. Connectez-vous en administrateur pour la renouveler.`
+                    : licenseSummary.status === 'suspended'
+                    ? `La licence de ${licenseSummary.organizationName} est suspendue.`
+                    : `Licence ${licenseSummary.planName} : expiration dans ${licenseSummary.daysRemaining} jour(s).`}
+                </span>
+              </div>
+            )}
+
           {isFirestorePrimary && (
             <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] flex items-start gap-2">
               <Database size={15} className="shrink-0 mt-0.5 text-amber-400" />
@@ -473,12 +513,12 @@ export default function Login() {
           <div className="relative flex items-center justify-center my-4">
             <div className="border-t border-slate-800 w-full"></div>
             <span className="bg-[#0c1222] px-2.5 text-[10px] font-bold text-slate-500 uppercase tracking-wider shrink-0 text-center">
-              Ou synchro Cloud Google
+              Admin / Architecte · Google Cloud
             </span>
             <div className="border-t border-slate-800 w-full"></div>
           </div>
 
-          {/* Optional Google Sign-In CTA for Firestore & Inter-Site Cloud Sync */}
+          {/* Restricted Google Sign-In CTA for Admin / Architecte & Inter-Site Cloud Sync */}
           <button
             type="button"
             onClick={handleGoogleLogin}
@@ -503,8 +543,11 @@ export default function Login() {
                 d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
               />
             </svg>
-            <span className="truncate">Se connecter avec Google (Cloud)</span>
+            <span className="truncate">Google (Admin / Architecte uniquement)</span>
           </button>
+          <p className="text-[10px] text-slate-400 text-center mt-2">
+            Les autres utilisateurs se connectent uniquement avec leur compte local ci-dessus.
+          </p>
 
           {/* Quick-Access Role Badges */}
           {!requiresSetup && (

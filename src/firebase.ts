@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, setPersistence, browserLocalPersistence } from 'firebase/auth';
 import { getFirestore, enableIndexedDbPersistence, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -15,6 +15,11 @@ enableIndexedDbPersistence(db).catch((err) => {
 });
 
 export const auth = getAuth(app);
+
+// Persist the first-launch Google pairing session across browser closes, PC reboots, and server restarts
+setPersistence(auth, browserLocalPersistence).catch((err) => {
+  console.warn('Firebase auth local persistence fallback:', err);
+});
 
 async function testConnection() {
   try {

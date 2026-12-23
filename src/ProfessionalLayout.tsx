@@ -12,7 +12,6 @@ import {
   LogOut,
   ShieldCheck,
   Cpu,
-  Wifi,
   Store,
   Menu,
   X,
@@ -38,12 +37,17 @@ import {
   UserCog,
   Eye,
   ShieldOff,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { subscribeCollection, subscribeErpSettingsDoc } from './lib/erpDb';
-import { MODULES_CATALOG, TAB_TO_MODULE_ID } from './lib/modulesCatalog';
+import { TAB_TO_MODULE_ID, getLicenseStatusLabel } from './lib/modulesCatalog';
 import type { RbacResourceId } from './lib/rbacCatalog';
 import ModuleLockedGate from './components/ModuleLockedGate';
 import AccessDeniedGate from './components/AccessDeniedGate';
+import SyncCenterModal from './components/SyncCenterModal';
 
 import Sales from './Sales';
 
@@ -72,6 +76,7 @@ import { useToast } from './ToastContext';
 import { useTheme, THEME_OPTIONS } from './ThemeContext';
 import { useModules } from './ModuleContext';
 import { useRbac } from './RbacContext';
+import { useSync } from './SyncContext';
 import { useNavigate } from 'react-router-dom';
 import { formatReadableError } from './firestoreUtils';
 
@@ -99,10 +104,10 @@ type TabId =
   | 'settings';
 
 export default function ProfessionalLayout() {
-  const { authReady, firebaseUser, currentUser, logout } = useAuth();
+  const { authReady, firebaseUser, currentUser, logout, loginAsRole } = useAuth();
   const { showToast } = useToast();
   const { theme, setTheme, themeMeta, isLight, menuLayout, setMenuLayout, toggleMenuLayout } = useTheme();
-  const { isTabUnlocked, activeModuleCount, trialModuleCount } = useModules();
+  const { isTabUnlocked, license, effectiveStatus, daysRemaining, isLifetime, isLicenseValid } = useModules();
   const {
     roles: rbacRoles,
     activeRole,
@@ -112,12 +117,25 @@ export default function ProfessionalLayout() {
     setSimulatedRole,
     hasPermission,
   } = useRbac();
+  const {
+    syncConfig,
+    queueStats,
+    isOnline,
+    isGoogleSessionActive,
+    isFlushing,
+  } = useSync();
   const navigate = useNavigate();
   const siteId = currentUser?.siteId || 'site1';
 
   const [activeTab, setActiveTab] = useState<TabId>('sales');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [screenLocked, setScreenLocked] = useState(false);
+  const [unlockUsername, setUnlockUsername] = useState('');
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('shekinah_sidebar_collapsed') === 'true';
@@ -258,11 +276,15 @@ export default function ProfessionalLayout() {
     { id: 'audit', label: 'Traçabilité (Audit)', shortLabel: 'Audit', shortcut: 'F10', icon: ShieldCheck },
     { id: 'reports', label: 'Rapports & Imports Excel', shortLabel: 'Rapports', shortcut: 'F12', icon: Printer },
     { id: 'hr', label: 'RH, Gardes & Primes', shortLabel: 'RH', shortcut: 'R1', icon: CalendarClock },
-    { id: 'saas_admin', label: 'Back-Office SaaS', shortLabel: 'Licences', shortcut: 'S1', icon: KeyRound },
+    { id: 'saas_admin', label: 'Licences Clients', shortLabel: 'Licences', shortcut: 'S1', icon: KeyRound },
     {
       id: 'modules',
-      label: `Modules & Abos (${activeModuleCount + trialModuleCount}/${MODULES_CATALOG.length})`,
-      shortLabel: 'Modules',
+      label: isLicenseValid
+        ? isLifetime
+          ? 'Licence & Accès (À vie)'
+          : `Licence & Accès (${daysRemaining}j)`
+        : `Licence (${getLicenseStatusLabel(effectiveStatus)})`,
+      shortLabel: 'Licence',
       shortcut: 'F1',
       icon: Blocks,
     },
@@ -292,6 +314,49 @@ export default function ProfessionalLayout() {
       : interSiteSyncEnabled
       ? 'Sync En Ligne : Active'
       : 'Mode 100% Local';
+
+  const syncPendingCount = queueStats.pending + queueStats.syncing;
+  const syncStatusMeta = !isOnline
+    ? {
+        label: syncPendingCount > 0 ? `Hors-ligne (${syncPendingCount})` : 'Hors-ligne',
+        cls: 'bg-amber-500/10 border-amber-500/30 text-amber-400 hover:bg-amber-500/20',
+        dot: 'bg-amber-400',
+        icon: 'offline' as const,
+      }
+    : queueStats.failed > 0
+    ? {
+        label: `${queueStats.failed} échec${queueStats.failed > 1 ? 's' : ''}`,
+        cls: 'bg-rose-500/10 border-rose-500/30 text-rose-400 hover:bg-rose-500/20',
+        dot: 'bg-rose-400',
+        icon: 'error' as const,
+      }
+    : isFlushing
+    ? {
+        label: syncPendingCount > 0 ? `Sync (${syncPendingCount})…` : 'Sync…',
+        cls: 'bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20',
+        dot: 'bg-blue-400',
+        icon: 'syncing' as const,
+      }
+    : syncPendingCount > 0
+    ? {
+        label: `${syncPendingCount} en att.`,
+        cls: 'bg-amber-500/10 border-amber-500/30 text-amber-400 hover:bg-amber-500/20',
+        dot: 'bg-amber-400',
+        icon: 'pending' as const,
+      }
+    : !syncConfig.paired || !isGoogleSessionActive
+    ? {
+        label: 'À appairer',
+        cls: 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-800',
+        dot: 'bg-amber-400',
+        icon: 'pair' as const,
+      }
+    : {
+        label: 'Sync OK',
+        cls: 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400 hover:bg-emerald-500/20',
+        dot: 'bg-emerald-400',
+        icon: 'ok' as const,
+      };
 
   const selectTab = (tab: TabId) => {
     setActiveTab(tab);
@@ -346,16 +411,23 @@ export default function ProfessionalLayout() {
             </span>
           </div>
 
-          <div
-            className={`hidden xl:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border whitespace-nowrap ${
-              activeDbEngine === 'cloud_sql_postgres' || activeDbEngine === 'firestore_hybrid' || interSiteSyncEnabled
-                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400'
-                : 'bg-slate-800/60 border-slate-700 text-slate-300'
-            }`}
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            title="Ouvrir le Centre de Synchronisation Hybride & File hors-ligne"
+            className={`hidden xl:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border whitespace-nowrap transition-colors cursor-pointer ${syncStatusMeta.cls}`}
           >
-            <Wifi size={14} />
-            <span>{syncLabel}</span>
-          </div>
+            {syncStatusMeta.icon === 'offline' ? (
+              <CloudOff size={14} />
+            ) : syncStatusMeta.icon === 'error' ? (
+              <AlertTriangle size={14} />
+            ) : syncStatusMeta.icon === 'syncing' ? (
+              <RefreshCw size={14} className="animate-spin" />
+            ) : (
+              <Cloud size={14} />
+            )}
+            <span>{syncStatusMeta.label}</span>
+          </button>
 
           <div className="hidden 2xl:flex items-center gap-1.5 px-3 py-1.5 bg-[#0e1627] border border-slate-800 rounded-lg text-xs font-mono text-slate-200 whitespace-nowrap tabular-nums">
             <Clock size={14} className="text-slate-400" />
@@ -375,8 +447,30 @@ export default function ProfessionalLayout() {
           </div>
         </div>
 
-        {/* Right: Menu Orientation, Color Mode Picker, User Pill & Logout */}
+        {/* Right: Sync Status (< xl), Menu Orientation, Color Mode Picker, User Pill & Logout */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {/* Bouton compact Sync (< xl) */}
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            aria-label={`Synchronisation : ${syncStatusMeta.label}`}
+            title={`Synchronisation : ${syncStatusMeta.label}`}
+            className={`relative xl:hidden flex items-center justify-center min-w-[40px] min-h-[40px] sm:min-h-0 px-2 py-2 border rounded-xl text-xs font-bold transition-colors cursor-pointer ${syncStatusMeta.cls}`}
+          >
+            {syncStatusMeta.icon === 'offline' ? (
+              <CloudOff size={15} />
+            ) : syncStatusMeta.icon === 'error' ? (
+              <AlertTriangle size={15} />
+            ) : syncStatusMeta.icon === 'syncing' ? (
+              <RefreshCw size={15} className="animate-spin" />
+            ) : (
+              <Cloud size={15} />
+            )}
+            <span
+              className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${syncStatusMeta.dot}`}
+            />
+          </button>
+
           {/* Bascule Menu Horizontal / Vertical (Tablettes & PC) */}
           <button
             type="button"
@@ -537,6 +631,21 @@ export default function ProfessionalLayout() {
           </div>
 
           <button
+            type="button"
+            onClick={() => {
+              setUnlockUsername(currentUser?.email || '');
+              setUnlockPassword('');
+              setUnlockError(null);
+              setScreenLocked(true);
+            }}
+            className="flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-2 bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+            title="Verrouiller le poste ou changer de caissier rapidement"
+          >
+            <Lock size={15} />
+            <span className="hidden lg:inline">Verrouiller</span>
+          </button>
+
+          <button
             onClick={handleLogout}
             className="flex items-center justify-center gap-1.5 min-w-[40px] min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-xl text-xs font-bold transition-all cursor-pointer"
             title="Déconnexion sécurisée"
@@ -546,6 +655,33 @@ export default function ProfessionalLayout() {
           </button>
         </div>
       </header>
+
+      {/* LICENSE EXPIRY / SUSPENSION BANNER */}
+      {(!isLicenseValid || (!isLifetime && daysRemaining <= 14)) && (
+        <div
+          className={`shrink-0 z-20 px-3 sm:px-6 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+            !isLicenseValid
+              ? 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+              : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <KeyRound size={14} className="shrink-0" />
+            <span className="truncate">
+              {!isLicenseValid
+                ? `Licence ${getLicenseStatusLabel(effectiveStatus).toLowerCase()} pour « ${license.organizationName} ».`
+                : `Votre licence « ${license.planName} » expire dans ${daysRemaining} jour${daysRemaining > 1 ? 's' : ''} (${new Date(license.validUntil).toLocaleDateString('fr-FR')}).`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('modules')}
+            className="px-2.5 py-1 rounded-lg bg-slate-900/70 hover:bg-slate-900 border border-white/15 text-[11px] font-bold text-white cursor-pointer shrink-0"
+          >
+            {!isLicenseValid ? 'Renouveler / Activer' : 'Voir la Licence'}
+          </button>
+        </div>
+      )}
 
       {/* SIMULATION BANNER WHEN ADMIN PREVIEWS ANOTHER ROLE */}
       {simulatedRoleId && (
@@ -992,8 +1128,7 @@ export default function ProfessionalLayout() {
               return (
                 <ModuleLockedGate
                   moduleId={moduleId}
-                  exchangeRate={exchangeRate}
-                  onGoToModules={() => setActiveTab('modules')}
+                  onGoToLicense={() => setActiveTab('modules')}
                 />
               );
             }
@@ -1100,6 +1235,106 @@ export default function ProfessionalLayout() {
           </button>
         </div>
       </nav>
+
+      <SyncCenterModal
+        isOpen={syncModalOpen}
+        onClose={() => setSyncModalOpen(false)}
+      />
+
+      {/* QUICK COUNTER LOCK / FAST CASHIER SWITCH OVERLAY */}
+      {screenLocked && (
+        <div className="fixed inset-0 z-[100] bg-[#050811]/95 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-[#0c1222] border border-slate-700 p-6 shadow-2xl space-y-4">
+            <div className="flex flex-col items-center text-center gap-2">
+              <div className="w-12 h-12 rounded-2xl bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400">
+                <Lock size={22} />
+              </div>
+              <h2 className="text-base font-bold text-white">Poste verrouillé</h2>
+              <p className="text-xs text-slate-400">
+                La synchronisation du site reste active en arrière-plan. Déverrouillez ou connectez
+                un autre opérateur local.
+              </p>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setUnlockError(null);
+                setUnlocking(true);
+                try {
+                  await loginAsRole(
+                    currentUser?.role || 'cashier',
+                    undefined,
+                    unlockUsername.trim(),
+                    unlockPassword
+                  );
+                  setScreenLocked(false);
+                  setUnlockPassword('');
+                  showToast('Poste déverrouillé.', 'success');
+                } catch (err: any) {
+                  setUnlockError(err?.message || 'Identifiant ou mot de passe incorrect.');
+                } finally {
+                  setUnlocking(false);
+                }
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  Identifiant opérateur
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={unlockUsername}
+                  onChange={(e) => setUnlockUsername(e.target.value)}
+                  placeholder="ex. caisse1 ou admin"
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#070b14] border border-slate-700 text-white text-xs focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  Mot de passe / code d’accès
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={unlockPassword}
+                  onChange={(e) => setUnlockPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#070b14] border border-slate-700 text-white text-xs focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              {unlockError && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px]">
+                  {unlockError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={unlocking || !unlockUsername.trim() || !unlockPassword}
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs disabled:opacity-50 cursor-pointer"
+              >
+                {unlocking ? 'Vérification…' : 'Déverrouiller / Changer d’opérateur'}
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => {
+                setScreenLocked(false);
+                handleLogout();
+              }}
+              className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+            >
+              Retour à l’écran de connexion complet
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

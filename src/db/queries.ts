@@ -124,6 +124,35 @@ export async function listErpRecords(siteKey: string, collectionName: string) {
   }
 }
 
+export async function getErpRecord(
+  siteKey: string,
+  collectionName: string,
+  docId: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(erpRecords)
+      .where(
+        and(
+          eq(erpRecords.siteKey, siteKey),
+          eq(erpRecords.collectionName, collectionName),
+          eq(erpRecords.docId, docId)
+        )
+      )
+      .limit(1);
+    if (!rows[0]) return null;
+    const payload =
+      typeof rows[0].payload === 'object' && rows[0].payload !== null
+        ? (rows[0].payload as Record<string, unknown>)
+        : {};
+    return { ...payload, id: rows[0].docId };
+  } catch (error) {
+    console.error(`Failed to fetch ${collectionName}/${docId}:`, error);
+    throw new Error(`Failed to fetch record from ${collectionName}.`, { cause: error });
+  }
+}
+
 export async function upsertErpRecord(
   siteKey: string,
   collectionName: string,

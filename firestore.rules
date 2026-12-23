@@ -9,146 +9,181 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    match /test/{docId} {
-      allow read: if true;
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPayloadSize() {
+      return request.resource != null && request.resource.data.keys().size() <= 120;
+    }
+
+    function isDocOwnerOrCreator() {
+      return isVerifiedUser() && (
+        !('createdByUid' in resource.data) ||
+        resource.data.createdByUid == request.auth.uid
+      );
     }
 
     match /sites/{siteId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isSignedIn() && isValidId(siteId);
+      allow read: if isVerifiedUser() && isValidId(siteId);
+      allow create, update: if isVerifiedUser() && isValidId(siteId) && isValidPayloadSize();
+      allow delete: if isVerifiedUser() && isValidId(siteId) && isDocOwnerOrCreator();
 
       match /inventory/{productId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(productId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(productId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(productId);
       }
 
       match /procurement/{procurementId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(procurementId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(procurementId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(procurementId);
       }
 
       match /suppliers/{supplierId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(supplierId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(supplierId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(supplierId);
       }
 
       match /sales/{saleId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(saleId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(saleId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(saleId) && isDocOwnerOrCreator();
       }
 
       match /credits/{creditId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(creditId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(creditId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(creditId) && isDocOwnerOrCreator();
       }
 
       match /patients/{patientId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(patientId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(patientId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(patientId) && isDocOwnerOrCreator();
       }
 
       match /prescriptions/{prescriptionId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(prescriptionId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(prescriptionId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(prescriptionId) && isDocOwnerOrCreator();
       }
 
       match /lots/{lotId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(lotId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(lotId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(lotId);
       }
 
       match /alerts/{alertId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(alertId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(alertId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(alertId);
       }
 
+      // Immutable legal compliance registers (append-only)
       match /auditlogs/{logId} {
-        allow read: if isSignedIn();
-        allow create: if isSignedIn() && isValidId(logId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create: if isVerifiedUser() && isValidId(logId) && isValidPayloadSize();
+        allow update, delete: if false;
+      }
+
+      match /narcotics_logs/{logId} {
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create: if isVerifiedUser() && isValidId(logId) && isValidPayloadSize();
         allow update, delete: if false;
       }
 
       match /settings/{settingId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(settingId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(settingId) && isValidPayloadSize();
+        allow delete: if false;
       }
 
       match /cash_sessions/{sessionId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(sessionId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(sessionId) && isValidPayloadSize();
+        allow delete: if false;
       }
 
       match /cash_expenses/{expenseId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(expenseId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(expenseId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(expenseId) && isDocOwnerOrCreator();
       }
 
       match /transfers/{transferId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(transferId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(transferId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(transferId) && isDocOwnerOrCreator();
       }
 
       match /inventory_counts/{countId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(countId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(countId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(countId) && isDocOwnerOrCreator();
       }
 
       match /supplier_invoices/{invoiceId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(invoiceId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(invoiceId) && isValidPayloadSize();
+        allow delete: if false;
       }
 
       match /insurer_batches/{batchId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(batchId);
-      }
-
-      match /narcotics_logs/{logId} {
-        allow read: if isSignedIn();
-        allow create: if isSignedIn() && isValidId(logId);
-        allow update, delete: if false;
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(batchId) && isValidPayloadSize();
+        allow delete: if false;
       }
 
       match /clinical_rules/{ruleId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(ruleId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(ruleId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(ruleId);
       }
 
       match /notifications_log/{notifId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(notifId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(notifId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(notifId) && isDocOwnerOrCreator();
       }
 
       match /hr_shifts/{shiftId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(shiftId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(shiftId) && isValidPayloadSize();
+        allow delete: if isVerifiedUser() && isValidId(shiftId) && isDocOwnerOrCreator();
       }
 
       match /saas_tenants/{tenantId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(tenantId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(tenantId) && isValidPayloadSize();
+        allow delete: if false;
       }
 
       match /saas_licenses/{licenseId} {
-        allow read: if isSignedIn();
-        allow create, update, delete: if isSignedIn() && isValidId(licenseId);
+        allow read: if isVerifiedUser() && isValidId(siteId);
+        allow create, update: if isVerifiedUser() && isValidId(licenseId) && isValidPayloadSize();
+        allow delete: if false;
       }
     }
 
     match /settings/{settingId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isSignedIn() && isValidId(settingId);
+      allow read: if isVerifiedUser();
+      allow create, update: if isVerifiedUser() && isValidId(settingId) && isValidPayloadSize();
+      allow delete: if false;
     }
 
     match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isVerifiedUser() && request.auth.uid == userId;
 
       match /profile/{profileId} {
-        allow read, write: if isSignedIn() && request.auth.uid == userId;
+        allow read, write: if isVerifiedUser() && request.auth.uid == userId;
       }
     }
   }

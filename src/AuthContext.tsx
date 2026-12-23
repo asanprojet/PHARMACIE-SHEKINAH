@@ -38,9 +38,12 @@ interface AuthContextType {
   ) => Promise<void>;
   switchRole: (roleKey: string) => void;
   logout: () => Promise<void>;
+  disconnectSiteGoogleSession: () => Promise<void>;
 }
 
 const LOCAL_ROLE_KEY = 'pharmaflow_active_role_v2';
+const ACTIVE_MODE_KEY = 'shekinah_active_auth_mode_v1';
+const ERP_LOGGED_OUT_KEY = 'shekinah_erp_signed_out_v1';
 const LEGACY_LOCAL_SESSION_KEY = 'shekinah_local_session_v1';
 
 export const defaultProfiles: Record<string, Omit<AppUserProfile, 'authMode'>> = {
@@ -101,6 +104,7 @@ const AuthContext = createContext<AuthContextType>({
   loginAsRole: async () => {},
   switchRole: () => {},
   logout: async () => {},
+  disconnectSiteGoogleSession: async () => {},
 });
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
@@ -109,11 +113,21 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [authReady, setAuthReady] = useState(false);
   const [loading, setLoading] = useState(false);
   const localTokenRef = useRef<string | null>(null);
+  const currentUserRef = useRef<AppUserProfile | null>(null);
 
-  // Register unified token bridge for PostgreSQL / Firestore router
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
+  // Register unified token bridge for PostgreSQL / Firestore router.
+  // IMPORTANT: when an employee works in local mode, ALWAYS send their local RBAC token
+  // to backend APIs even if the site's paired Google sync session is active in the background.
   useEffect(() => {
     registerErpAuthBridge(
       async () => {
+        if (currentUserRef.current?.authMode === 'local' && localTokenRef.current) {
+          return localTokenRef.current;
+        }
         if (auth.currentUser) {
           try {
             return await auth.currentUser.getIdToken();
@@ -177,6 +191,49 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       setFirebaseUser(user);
 
       if (user) {
+        const explicitlyLoggedOut = (() => {
+          try {
+            return localStorage.getItem(ERP_LOGGED_OUT_KEY) === '1';
+          } catch {
+            return false;
+          }
+        })();
+        const activeMode = (() => {
+          try {
+            return localStorage.getItem(ACTIVE_MODE_KEY);
+          } catch {
+            return null;
+          }
+        })();
+
+        // Keep the paired site Google session alive silently without forcing auto-login
+        // after a user logout or while a local cashier/pharmacist session is active.
+        if (explicitlyLoggedOut || activeMode === 'local') {
+          setAuthReady(true);
+          return;
+        }
+
+        // Verify allowlist silently before restoring an automatic Google Admin/Architecte ERP session
+        try {
+          const idToken = await user.getIdToken();
+          const verifyRes = await fetch('/api/auth/verify-google-admin', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({}),
+          });
+          if (!mounted) return;
+          if (!verifyRes.ok) {
+            setCurrentUser(null);
+            setAuthReady(true);
+            return;
+          }
+        } catch {
+          // Backend temporarily unreachable on boot — allow paired Google admin session restore
+        }
+
         localTokenRef.current = null;
         const savedRole = localStorage.getItem(LOCAL_ROLE_KEY) || 'super_admin';
         const profile = buildGoogleProfile(user, savedRole);
@@ -203,7 +260,30 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
       const cred = await signInWithPopup(auth, provider);
+      const idToken = await cred.user.getIdToken();
+
+      const verifyRes = await fetch('/api/auth/verify-google-admin', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const verifyJson = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok) {
+        if (auth.currentUser?.uid === cred.user.uid) {
+          await fbSignOut(auth).catch(() => {});
+        }
+        throw new Error(
+          verifyJson?.error ||
+            "Ce compte Google n'est pas autorisé comme Admin / Architecte pour ce site."
+        );
+      }
+
       localTokenRef.current = null;
+      localStorage.removeItem(ERP_LOGGED_OUT_KEY);
+      localStorage.setItem(ACTIVE_MODE_KEY, 'google');
       localStorage.setItem(LOCAL_ROLE_KEY, roleKey);
       const profile = buildGoogleProfile(cred.user, roleKey);
       setCurrentUser(profile);
@@ -247,6 +327,8 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         authMode: 'local',
       };
 
+      localStorage.removeItem(ERP_LOGGED_OUT_KEY);
+      localStorage.setItem(ACTIVE_MODE_KEY, 'local');
       localStorage.setItem(LOCAL_ROLE_KEY, 'super_admin');
       setCurrentUser(resolvedProfile);
     } finally {
@@ -304,6 +386,8 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         authMode: 'local',
       };
 
+      localStorage.removeItem(ERP_LOGGED_OUT_KEY);
+      localStorage.setItem(ACTIVE_MODE_KEY, 'local');
       localStorage.setItem(LOCAL_ROLE_KEY, resolvedRoleKey);
       setCurrentUser(resolvedProfile);
     } finally {
@@ -355,16 +439,24 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   };
 
   const logout = async () => {
+    // End ONLY the active ERP user session.
+    // The paired site Google synchronization session remains alive in the background
+    // until an administrator explicitly disconnects it from the Sync Center.
     localStorage.removeItem(LOCAL_ROLE_KEY);
+    localStorage.removeItem(ACTIVE_MODE_KEY);
     localStorage.removeItem(LEGACY_LOCAL_SESSION_KEY);
+    localStorage.setItem(ERP_LOGGED_OUT_KEY, '1');
     localTokenRef.current = null;
     setCurrentUser(null);
+  };
+
+  const disconnectSiteGoogleSession = async () => {
     try {
       if (auth.currentUser) {
         await fbSignOut(auth);
       }
     } catch (e) {
-      console.warn('Sign out error:', e);
+      console.warn('Site Google sign out error:', e);
     }
   };
 
@@ -380,6 +472,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         loginAsRole,
         switchRole,
         logout,
+        disconnectSiteGoogleSession,
       }}
     >
       {children}

@@ -39,6 +39,11 @@ export default function Sales() {
   const [paymentMethod, setPaymentMethod] = useState<'ESPECES' | 'AIRTEL' | 'ORANGE' | 'MPESA' | 'CARTE'>('ESPECES');
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [amountReceived, setAmountReceived] = useState<string>('');
+  const [splitMode, setSplitMode] = useState<boolean>(false);
+  const [splitCashUSD, setSplitCashUSD] = useState<string>('');
+  const [splitCashCDF, setSplitCashCDF] = useState<string>('');
+  const [splitMobileUSD, setSplitMobileUSD] = useState<string>('');
+  const [splitMobileProvider, setSplitMobileProvider] = useState<'MPESA' | 'AIRTEL' | 'ORANGE'>('MPESA');
   const [siteId] = useState('site1');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [lastTicket, setLastTicket] = useState<any | null>(null);
@@ -169,17 +174,37 @@ export default function Sales() {
   const netTotalUSD = Math.max(0, rawTotalUSD - discountAmountUSD);
   const netTotalCDF = Math.round(netTotalUSD * exchangeRate);
 
+  const parsedSplitCashUSD = Math.max(0, parseFloat(splitCashUSD) || 0);
+  const parsedSplitCashCDF = Math.max(0, parseFloat(splitCashCDF) || 0);
+  const parsedSplitMobileUSD = Math.max(0, parseFloat(splitMobileUSD) || 0);
+  const splitPaidTotalUSD =
+    parsedSplitCashUSD + parsedSplitMobileUSD + parsedSplitCashCDF / Math.max(1, exchangeRate);
+  const splitRemainingUSD = Math.max(0, netTotalUSD - splitPaidTotalUSD);
+  const splitChangeUSD = Math.max(0, splitPaidTotalUSD - netTotalUSD);
+  const splitChangeCDF = Math.round(splitChangeUSD * exchangeRate);
+  const isCreditSale = clientType.includes('CREDIT') || clientType.includes('ASSURANCE');
+
   const parsedReceived =
     parseFloat(amountReceived) || (currency === 'USD' ? netTotalUSD : netTotalCDF);
-  const changeGiven =
-    currency === 'USD'
-      ? Math.max(0, parsedReceived - netTotalUSD)
-      : Math.max(0, parsedReceived - netTotalCDF);
+  const changeGiven = splitMode
+    ? splitChangeUSD
+    : currency === 'USD'
+    ? Math.max(0, parsedReceived - netTotalUSD)
+    : Math.max(0, parsedReceived - netTotalCDF);
 
   const finalizeSale = async () => {
     if (cart.length === 0 || isProcessing) return;
     if (!currentUser) {
       showToast('Session opérateur requise pour valider une vente.', 'error');
+      return;
+    }
+    if (splitMode && !isCreditSale && splitPaidTotalUSD + 0.01 < netTotalUSD) {
+      showToast(
+        `Paiement mixte insuffisant : reste $ ${splitRemainingUSD.toFixed(2)} (${Math.round(
+          splitRemainingUSD * exchangeRate
+        ).toLocaleString()} FC) à encaisser.`,
+        'error'
+      );
       return;
     }
 
@@ -190,6 +215,19 @@ export default function Sales() {
       const cashierName =
         currentUser.displayName || currentUser.email || 'Caissier Titulaire';
       const nowIso = new Date().toISOString();
+
+      const effectivePaymentMethod = splitMode ? 'MIXTE' : paymentMethod;
+      const paymentBreakdown = splitMode
+        ? {
+            cashUSD: Number(parsedSplitCashUSD.toFixed(2)),
+            cashCDF: Math.round(parsedSplitCashCDF),
+            mobileUSD: Number(parsedSplitMobileUSD.toFixed(2)),
+            mobileProvider: parsedSplitMobileUSD > 0 ? splitMobileProvider : null,
+            exchangeRate,
+            totalPaidUSD: Number(splitPaidTotalUSD.toFixed(2)),
+            changeUSD: Number(splitChangeUSD.toFixed(2)),
+          }
+        : null;
 
       for (const item of cart) {
         const itemPrice = Number(item.price) || 0;
@@ -206,7 +244,8 @@ export default function Sales() {
           unitPriceUSD: itemPrice,
           discountPercent: safeDiscount,
           totalUSD: Number(lineDiscounted.toFixed(2)),
-          paymentMethod,
+          paymentMethod: effectivePaymentMethod,
+          ...(paymentBreakdown ? { paymentBreakdown } : {}),
           currency,
           client: clientType,
           cashier: cashierName,
@@ -216,7 +255,7 @@ export default function Sales() {
         await incrementErpDocField(siteId, 'inventory', item.id, 'stockLevel', -itemQty);
       }
 
-      if (clientType.includes('CREDIT') || clientType.includes('ASSURANCE')) {
+      if (isCreditSale) {
         await createErpDoc(siteId, 'credits', {
           code: `CRD-${Date.now().toString().slice(-6)}`,
           clientName: clientType,
@@ -231,11 +270,19 @@ export default function Sales() {
         });
       }
 
+      const breakdownAudit = paymentBreakdown
+        ? ` [USD: $${paymentBreakdown.cashUSD}, CDF: ${paymentBreakdown.cashCDF.toLocaleString()} FC${
+            paymentBreakdown.mobileUSD > 0
+              ? `, ${paymentBreakdown.mobileProvider}: $${paymentBreakdown.mobileUSD}`
+              : ''
+          }]`
+        : '';
+
       await createErpDoc(siteId, 'auditlogs', {
         userId: currentUser.email || cashierName,
         action: `Vente ${ticketId} : ${cart.length} ligne(s) pour $${netTotalUSD.toFixed(
           2
-        )} (${netTotalCDF.toLocaleString()} FC) en ${paymentMethod}`,
+        )} (${netTotalCDF.toLocaleString()} FC) en ${effectivePaymentMethod}${breakdownAudit}`,
         timestamp: nowIso,
       });
 
@@ -246,11 +293,12 @@ export default function Sales() {
         discountPercent: safeDiscount,
         totalUSD: netTotalUSD,
         totalCDF: netTotalCDF,
-        paymentMethod,
+        paymentMethod: effectivePaymentMethod,
+        paymentBreakdown,
         currency,
         client: clientType,
         cashier: cashierName,
-        received: parsedReceived,
+        received: splitMode ? splitPaidTotalUSD : parsedReceived,
         change: changeGiven,
         date: new Date().toLocaleString(),
       };
@@ -259,6 +307,9 @@ export default function Sales() {
       setIsReceiptModalOpen(true);
       setCart([]);
       setAmountReceived('');
+      setSplitCashUSD('');
+      setSplitCashCDF('');
+      setSplitMobileUSD('');
       setDiscountPercent(0);
       showToast(`Vente ${ticketId} enregistrée et stocks mis à jour.`);
     } catch (err) {
@@ -703,67 +754,191 @@ export default function Sales() {
             </div>
 
             <div>
-              <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">MODE DE PAIEMENT</span>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value as any)}
-                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-2.5 text-[11px] font-semibold text-slate-200 focus:outline-none cursor-pointer"
-              >
-                <option value="ESPECES">Espèces (Cash)</option>
-                <option value="AIRTEL">Airtel Money</option>
-                <option value="ORANGE">Orange Money</option>
-                <option value="MPESA">M-Pesa</option>
-                <option value="CARTE">Visa / Mastercard</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
-            <div>
-              <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">REMISE (%)</span>
-              <input
-                type="number"
-                min="0"
-                max="100"
-                value={discountPercent}
-                onChange={(e) =>
-                  setDiscountPercent(Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0)))
-                }
-                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-            <div>
               <div className="flex justify-between items-center mb-1">
-                <span className="text-[10px] font-bold text-slate-500 uppercase">MONTANT REÇU</span>
+                <span className="text-[10px] font-bold text-slate-500 uppercase">MODE DE PAIEMENT</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setAmountReceived(String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF))
-                  }
-                  className="text-[10px] text-blue-400 hover:underline cursor-pointer"
+                  onClick={() => setSplitMode((v) => !v)}
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border cursor-pointer ${
+                    splitMode
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                  }`}
                 >
-                  [Exact]
+                  {splitMode ? 'Mixte actif' : '+ Mixte'}
                 </button>
               </div>
-              <input
-                type="number"
-                placeholder={String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF)}
-                value={amountReceived}
-                onChange={(e) => setAmountReceived(e.target.value)}
-                className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
-              />
+              {splitMode ? (
+                <div className="min-h-[40px] px-2.5 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold flex items-center">
+                  USD + CDF / Mobile
+                </div>
+              ) : (
+                <select
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value as any)}
+                  className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-2.5 text-[11px] font-semibold text-slate-200 focus:outline-none cursor-pointer"
+                >
+                  <option value="ESPECES">Espèces (Cash)</option>
+                  <option value="AIRTEL">Airtel Money</option>
+                  <option value="ORANGE">Orange Money</option>
+                  <option value="MPESA">M-Pesa</option>
+                  <option value="CARTE">Visa / Mastercard</option>
+                </select>
+              )}
             </div>
           </div>
 
-          {amountReceived && (
-            <div className="flex justify-between items-center px-3 py-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-[11px] font-mono tabular-nums">
-              <span className="text-slate-300">Rendu Monnaie :</span>
-              <span className="font-bold text-emerald-400">
-                {currency === 'USD'
-                  ? `$ ${changeGiven.toFixed(2)}`
-                  : `${Math.round(changeGiven).toLocaleString()} FC`}
-              </span>
+          {splitMode ? (
+            <div className="p-2.5 rounded-xl bg-[#0d1322] border border-slate-800 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                    Espèces USD ($)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="0.00"
+                    value={splitCashUSD}
+                    onChange={(e) => setSplitCashUSD(e.target.value)}
+                    className="w-full min-h-[36px] bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between items-center mb-0.5">
+                    <label className="text-[10px] font-bold text-slate-400">Espèces CDF (FC)</label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSplitCashCDF(
+                          String(Math.round(Math.max(0, netTotalUSD - parsedSplitCashUSD - parsedSplitMobileUSD) * exchangeRate))
+                        )
+                      }
+                      className="text-[9px] text-blue-400 hover:underline cursor-pointer"
+                    >
+                      Reste
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    min="0"
+                    step="100"
+                    placeholder="0"
+                    value={splitCashCDF}
+                    onChange={(e) => setSplitCashCDF(e.target.value)}
+                    className="w-full min-h-[36px] bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                    Opérateur Mobile
+                  </label>
+                  <select
+                    value={splitMobileProvider}
+                    onChange={(e) => setSplitMobileProvider(e.target.value as any)}
+                    className="w-full min-h-[36px] bg-[#070b14] border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200 focus:outline-none"
+                  >
+                    <option value="MPESA">M-Pesa</option>
+                    <option value="AIRTEL">Airtel Money</option>
+                    <option value="ORANGE">Orange Money</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                    Mobile Money (USD)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="0.00"
+                    value={splitMobileUSD}
+                    onChange={(e) => setSplitMobileUSD(e.target.value)}
+                    className="w-full min-h-[36px] bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-between items-center text-[11px] font-mono tabular-nums pt-1 border-t border-slate-800/80">
+                <span className="text-slate-400">
+                  Total saisi : <strong className="text-white">$ {splitPaidTotalUSD.toFixed(2)}</strong>
+                </span>
+                {splitRemainingUSD > 0.01 ? (
+                  <span className="font-bold text-amber-400">
+                    Reste : $ {splitRemainingUSD.toFixed(2)}
+                  </span>
+                ) : (
+                  <span className="font-bold text-emerald-400">
+                    Monnaie : {splitChangeCDF.toLocaleString()} FC
+                  </span>
+                )}
+              </div>
+              <div>
+                <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">REMISE (%)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  value={discountPercent}
+                  onChange={(e) =>
+                    setDiscountPercent(Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0)))
+                  }
+                  className="w-full min-h-[36px] bg-[#070b14] border border-slate-700 rounded-lg py-1.5 px-2.5 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
             </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2">
+                <div>
+                  <span className="block text-[10px] font-bold text-slate-500 uppercase mb-1">REMISE (%)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={discountPercent}
+                    onChange={(e) =>
+                      setDiscountPercent(Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0)))
+                    }
+                    className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between items-center mb-1">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">MONTANT REÇU</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAmountReceived(String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF))
+                      }
+                      className="text-[10px] text-blue-400 hover:underline cursor-pointer"
+                    >
+                      [Exact]
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    placeholder={String(currency === 'USD' ? netTotalUSD.toFixed(2) : netTotalCDF)}
+                    value={amountReceived}
+                    onChange={(e) => setAmountReceived(e.target.value)}
+                    className="w-full min-h-[40px] bg-[#0d1322] border border-slate-800 rounded-lg py-2 px-3 text-white font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {amountReceived && (
+                <div className="flex justify-between items-center px-3 py-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-300">Rendu Monnaie :</span>
+                  <span className="font-bold text-emerald-400">
+                    {currency === 'USD'
+                      ? `$ ${changeGiven.toFixed(2)}`
+                      : `${Math.round(changeGiven).toLocaleString()} FC`}
+                  </span>
+                </div>
+              )}
+            </>
           )}
 
           <div className="py-2.5 px-3.5 bg-[#0e1627] rounded-xl border border-blue-500/30 flex items-center justify-between gap-2 tabular-nums">
@@ -868,6 +1043,40 @@ export default function Sales() {
                 <span>Règlement :</span>
                 <span>{lastTicket.paymentMethod}</span>
               </div>
+              {lastTicket.paymentBreakdown && (
+                <div className="pt-1.5 mt-1 border-t border-dashed border-slate-700/70 space-y-0.5 text-[11px] text-slate-300">
+                  {lastTicket.paymentBreakdown.cashUSD > 0 && (
+                    <div className="flex justify-between">
+                      <span>Espèces USD :</span>
+                      <span>$ {lastTicket.paymentBreakdown.cashUSD.toFixed(2)}</span>
+                    </div>
+                  )}
+                  {lastTicket.paymentBreakdown.cashCDF > 0 && (
+                    <div className="flex justify-between">
+                      <span>Espèces CDF :</span>
+                      <span>{lastTicket.paymentBreakdown.cashCDF.toLocaleString()} FC</span>
+                    </div>
+                  )}
+                  {lastTicket.paymentBreakdown.mobileUSD > 0 && (
+                    <div className="flex justify-between">
+                      <span>{lastTicket.paymentBreakdown.mobileProvider || 'Mobile'} :</span>
+                      <span>$ {lastTicket.paymentBreakdown.mobileUSD.toFixed(2)}</span>
+                    </div>
+                  )}
+                  {lastTicket.paymentBreakdown.changeUSD > 0 && (
+                    <div className="flex justify-between text-emerald-400 font-bold">
+                      <span>Monnaie rendue :</span>
+                      <span>
+                        {Math.round(
+                          lastTicket.paymentBreakdown.changeUSD *
+                            (lastTicket.paymentBreakdown.exchangeRate || exchangeRate)
+                        ).toLocaleString()}{' '}
+                        FC
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="pt-3 border-t border-slate-800 space-y-2.5">

@@ -27,16 +27,8 @@ export type ModuleCategory =
   | 'Pilotage & Données'
   | 'Administration & Réseau';
 
-export type BillingCycle = 'monthly' | 'annual';
-export type ModuleStatus = 'active' | 'trial' | 'expired' | 'inactive';
-
-export type PaymentMethodSub =
-  | 'MPESA'
-  | 'AIRTEL_MONEY'
-  | 'ORANGE_MONEY'
-  | 'CARTE_BANCAIRE'
-  | 'VIREMENT'
-  | 'CLE_LICENCE';
+export type LicenseStatus = 'active' | 'trial' | 'expired' | 'suspended';
+export type IssuedLicenseStatus = 'ACTIVE' | 'UTILISEE' | 'REVOQUEE' | 'EXPIREE';
 
 export interface ModuleCatalogEntry {
   id: ErpModuleId;
@@ -47,51 +39,92 @@ export interface ModuleCatalogEntry {
   category: ModuleCategory;
   tagline: string;
   description: string;
-  monthlyPriceUSD: number;
-  annualPriceUSD: number;
   features: string[];
   recommended?: boolean;
 }
 
-export interface ModuleSubscriptionRecord {
-  moduleId: ErpModuleId;
-  status: ModuleStatus;
-  billingCycle: BillingCycle;
-  startedAt: string;
-  expiresAt: string;
-  autoRenew: boolean;
-  seatsIncluded: number;
-  lastPaymentRef?: string;
-  pricePaidUSD?: number;
-  trialUsed?: boolean;
-}
-
-export interface SubscriptionInvoiceRecord {
+export interface LicenseHistoryEntry {
   id: string;
-  invoiceNumber: string;
-  createdAt: string;
-  moduleIds: ErpModuleId[];
-  moduleNames: string[];
-  billingCycle: BillingCycle;
-  paymentMethod: PaymentMethodSub;
-  paymentAccount?: string;
-  subtotalUSD: number;
-  discountUSD: number;
-  totalUSD: number;
-  totalCDF: number;
-  periodStart: string;
-  periodEnd: string;
-  paidBy: string;
-  status: 'PAYE';
+  timestamp: string;
+  actor: string;
+  action: string;
+  details: string;
 }
 
-export interface ErpSubscriptionsState {
+export const LIFETIME_VALID_UNTIL = '2099-12-31T23:59:59.000Z';
+
+export interface OrganizationLicenseRecord {
+  licenseKey: string;
+  organizationName: string;
+  planName: string;
+  status: LicenseStatus;
+  validFrom: string;
+  validUntil: string;
+  isLifetime?: boolean;
+  maxUsers: number;
+  maxSites: number;
+  allowedModules: ErpModuleId[];
+  priceUSD: number;
+  billingRef?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  notes?: string;
+  issuedAt: string;
+  issuedBy: string;
+  updatedAt: string;
+  updatedBy: string;
+  history: LicenseHistoryEntry[];
+}
+
+export interface IssuedLicenseRecord {
+  id: string;
+  licenseKey: string;
+  organizationName: string;
+  city: string;
+  contactName: string;
+  contactPhone: string;
+  planName: string;
+  allowedModules: ErpModuleId[];
+  maxUsers: number;
+  maxSites: number;
+  validFrom: string;
+  validUntil: string;
+  isLifetime?: boolean;
+  priceUSD: number;
+  status: IssuedLicenseStatus;
+  notes?: string;
+  createdAt: string;
+  createdBy: string;
+  activatedAt?: string;
+  activatedBy?: string;
+}
+
+export interface ErpLicenseState {
   schemaVersion: number;
-  planLabel: string;
-  modules: Record<ErpModuleId, ModuleSubscriptionRecord>;
-  invoices: SubscriptionInvoiceRecord[];
+  currentLicense: OrganizationLicenseRecord;
+  issuedLicenses: IssuedLicenseRecord[];
   updatedAt: string;
 }
+
+export interface LicensePreset {
+  id: string;
+  name: string;
+  description: string;
+  maxUsers: number;
+  maxSites: number;
+  defaultDurationDays: number;
+  isLifetime?: boolean;
+  suggestedPriceUSD: number;
+  modules: ErpModuleId[];
+}
+
+export const MODULE_CATEGORIES: ModuleCategory[] = [
+  'Ventes & Finance',
+  'Stock & Logistique',
+  'Clinique & Conformité',
+  'Pilotage & Données',
+  'Administration & Réseau',
+];
 
 export const MODULES_CATALOG: ModuleCatalogEntry[] = [
   {
@@ -104,8 +137,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Encaissement rapide multi-devises & Mobile Money',
     description:
       'Comptoir de vente haute vitesse avec lecture code-barres, double affichage USD/CDF, contrôle allergies patient, paiements Mobile Money et tickets 80mm.',
-    monthlyPriceUSD: 25,
-    annualPriceUSD: 240,
     features: [
       'Encaissement multi-devises USD & Franc Congolais',
       'Paiements M-Pesa, Airtel Money, Orange Money & Espèces',
@@ -124,8 +155,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Sessions de caisse, écarts de comptage & petite caisse',
     description:
       'Ouverture et clôture de caisse par caissier avec fond initial USD/CDF, rapprochement Mobile Money, calcul des écarts et suivi des dépenses courantes.',
-    monthlyPriceUSD: 18,
-    annualPriceUSD: 173,
     features: [
       'Ouverture / Clôture de session avec fond de caisse USD & CDF',
       'Calcul automatique des écarts (théorique vs compté)',
@@ -144,8 +173,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Référentiel pharmaceutique complet & seuils d’alerte',
     description:
       'Gestion centralisée des spécialités DCI, codes CIP-13, prix d’achat/vente, seuils de rupture et fiches articles en temps réel.',
-    monthlyPriceUSD: 20,
-    annualPriceUSD: 192,
     features: [
       'Catalogue illimité de médicaments & parapharmacie',
       'Alertes automatiques de rupture & stock minimum',
@@ -164,8 +191,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Comptage tournant au scanner, écarts, casse & avaries',
     description:
       'Campagnes d’inventaire physique par catégorie avec comptage au scanner, calcul des écarts valorisés au PUMP et régularisation validée.',
-    monthlyPriceUSD: 16,
-    annualPriceUSD: 154,
     features: [
       'Campagnes d’inventaire par rayon ou catégorie',
       'Comparatif instantané Stock Théorique vs Compté',
@@ -183,8 +208,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Réapprovisionnement inter-succursales & traçabilité lots',
     description:
       'Pilotage des bons de transfert entre Dépôt Central et succursales avec suivi du transit, traçabilité des lots FEFO et ajustement stock.',
-    monthlyPriceUSD: 22,
-    annualPriceUSD: 211,
     features: [
       'Demandes et bons de transfert entre officines / dépôts',
       'Traçabilité complète par N° de lot & date de péremption',
@@ -202,8 +225,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Bons de commande grossistes & coût moyen pondéré',
     description:
       'Pilotage complet des réapprovisionnements, annuaire des grossistes agréés, réceptions de livraisons et recalcul automatique du PUMP.',
-    monthlyPriceUSD: 18,
-    annualPriceUSD: 173,
     features: [
       'Génération de bons de commande (PO) grossistes',
       'Recalcul automatique du PUMP à chaque réception',
@@ -221,8 +242,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Historique comptable des tickets & duplicatas officiels',
     description:
       'Archivage détaillé de toutes les factures comptoir, recherche multicritères par ticket ou client et réimpression certifiée.',
-    monthlyPriceUSD: 12,
-    annualPriceUSD: 115,
     features: [
       'Journal chronologique des encaissements',
       'Réimpression de factures individuelles & duplicatas',
@@ -240,8 +259,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Suivi des créances entreprises, mutuelles & échéanciers',
     description:
       'Gestion des comptes clients à terme, facturation différée des conventions assurances/entreprises et suivi des recouvrements.',
-    monthlyPriceUSD: 15,
-    annualPriceUSD: 144,
     features: [
       'Dossiers créances particuliers, cliniques & assureurs',
       'Suivi des échéances de paiement & relances',
@@ -259,8 +276,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Factures grossistes à payer & relevés mensuels tiers-payant',
     description:
       'Suivi des échéances et paiements partiels envers les grossistes, et génération des bordereaux groupés de facturation aux assureurs.',
-    monthlyPriceUSD: 17,
-    annualPriceUSD: 163,
     features: [
       'Échéancier des factures grossistes & paiements partiels',
       'Calcul automatique du solde restant dû par fournisseur',
@@ -278,8 +293,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Dossiers médicaux, allergies, fidélité & ordonnancier',
     description:
       'Suivi pharmacothérapeutique des patients, détection des allergies, gestion des taux tiers-payant et traçabilité des ordonnances.',
-    monthlyPriceUSD: 22,
-    annualPriceUSD: 211,
     features: [
       'Dossiers patients complets (allergies, pathologies)',
       'Gestion des couvertures assurances & taux (%)',
@@ -297,8 +310,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Contrôle substances réglementées & règles d’interactions',
     description:
       'Registre officiel des entrées/sorties de stupéfiants et psychotropes, combiné au moteur d’alertes allergies et interactions médicamenteuses.',
-    monthlyPriceUSD: 19,
-    annualPriceUSD: 182,
     features: [
       'Registre réglementaire stupéfiants (patient & prescripteur)',
       'Balance stricte des quantités entrées / délivrées',
@@ -316,8 +327,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Surveillance DLUO/DLP, quarantaine & retraits BPF',
     description:
       'Traçabilité réglementaire des lots par date d’expiration avec alertes 30/60/90 jours, mise en quarantaine et destruction certifiée.',
-    monthlyPriceUSD: 16,
-    annualPriceUSD: 154,
     features: [
       'Alertes graduées ≤ 30j, 60j, 90j et lots expirés',
       'Workflow de mise en quarantaine & retrait officiel',
@@ -334,9 +343,7 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     category: 'Clinique & Conformité',
     tagline: 'Piste d’audit inaltérable des actions opérateurs',
     description:
-      'Enregistrement horodaté de toutes les opérations sensibles (ventes, ajustements de prix, mouvements de stock, imports, abonnements).',
-    monthlyPriceUSD: 14,
-    annualPriceUSD: 134,
+      'Enregistrement horodaté de toutes les opérations sensibles (ventes, ajustements de prix, mouvements de stock, imports, licences).',
     features: [
       'Journal horodaté par opérateur & module',
       'Filtrage rapide des opérations critiques',
@@ -354,8 +361,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Rappels patients chroniques & alertes direction temps réel',
     description:
       'File d’alertes intelligentes (renouvellements chroniques, ruptures critiques, péremptions ≤ 30j) avec envoi WhatsApp/SMS et journal.',
-    monthlyPriceUSD: 15,
-    annualPriceUSD: 144,
     features: [
       'Détection automatique des patients à relancer',
       'Alertes ruptures critiques & lots proches de péremption',
@@ -373,8 +378,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Analytics direction, marges nettes & graphiques 7 jours',
     description:
       'Cockpit décisionnel pour le pharmacien titulaire : chiffre d’affaires, marge brute réelle vs PUMP, rotation des stocks et top ventes.',
-    monthlyPriceUSD: 19,
-    annualPriceUSD: 182,
     features: [
       'KPIs temps réel : CA, Marge brute & Panier moyen',
       'Graphiques comparatifs revenus vs coûts d’achat',
@@ -392,8 +395,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Centre d’impression, 12 rapports & import Excel complet',
     description:
       'Édition multi-formats (Word .docx, Excel .xlsx, PDF, Impression) de tous les bilans et importation en masse depuis modèles Excel.',
-    monthlyPriceUSD: 20,
-    annualPriceUSD: 192,
     features: [
       '12 rapports officiels imprimables & exportables',
       'Exportation vers Word (.docx), Excel (.xlsx) et PDF',
@@ -411,8 +412,6 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     tagline: 'Planning des permanences & calcul des primes vendeurs',
     description:
       'Organisation des équipes de garde (jour, nuit, week-end) et calcul automatique du chiffre d’affaires et des commissions par opérateur.',
-    monthlyPriceUSD: 16,
-    annualPriceUSD: 154,
     features: [
       'Planning hebdomadaire des gardes & permanences officine',
       'Assignation des pharmaciens & caissiers par tranche',
@@ -424,22 +423,22 @@ export const MODULES_CATALOG: ModuleCatalogEntry[] = [
     id: 'saas_admin',
     tabId: 'saas_admin',
     shortcut: 'S1',
-    name: 'Back-Office Éditeur & Licences Multi-Pharmacies',
-    shortName: 'Back-Office SaaS',
+    name: 'Émetteur de Licences & Multi-Organisations',
+    shortName: 'Licences Clients',
     category: 'Administration & Réseau',
-    tagline: 'Gestion des pharmacies clientes & générateur de licences',
+    tagline: 'Émission, durée de validité & quotas utilisateurs clients',
     description:
-      'Portail distributeur permettant d’enregistrer d’autres pharmacies clientes, générer des clés de licence modulaires et piloter leurs abonnements.',
-    monthlyPriceUSD: 29,
-    annualPriceUSD: 278,
+      'Portail distributeur permettant d’émettre des clés de licence complètes pour d’autres pharmacies avec choix des accès, durée et nombre d’utilisateurs.',
     features: [
-      'Registre des officines clientes (tenants) & statuts',
-      'Générateur de clés de licence liées aux modules souscrits',
-      'Activation automatique via Clé de Licence dans l’app',
-      'Révocation à distance & suivi des revenus d’abonnements',
+      'Générateur de clés de licence globales (accès + durée + utilisateurs)',
+      'Suivi du statut des clés (Active / Utilisée / Révoquée / Expirée)',
+      'Prolongation et révocation à distance depuis le portail',
+      'Exportation du certificat de licence officiel (PDF/Word/Excel)',
     ],
   },
 ];
+
+export const ALL_MODULE_IDS: ErpModuleId[] = MODULES_CATALOG.map((m) => m.id);
 
 export const MODULE_BY_ID: Record<ErpModuleId, ModuleCatalogEntry> = MODULES_CATALOG.reduce(
   (acc, item) => {
@@ -457,7 +456,63 @@ export const TAB_TO_MODULE_ID: Record<string, ErpModuleId | undefined> = MODULES
   {} as Record<string, ErpModuleId | undefined>
 );
 
-export const FULL_PACK_BUNDLE_DISCOUNT = 0.25; // 25% remise sur le pack intégral (18 modules)
+export const LICENSE_PRESETS: LicensePreset[] = [
+  {
+    id: 'essentielle',
+    name: 'Licence Essentielle',
+    description: 'Officine indépendante : vente comptoir, stock, achats et rapports.',
+    maxUsers: 5,
+    maxSites: 1,
+    defaultDurationDays: 365,
+    suggestedPriceUSD: 450,
+    modules: [
+      'pos_sales',
+      'cash_register',
+      'inventory_stock',
+      'procurement_pump',
+      'invoices_billing',
+      'expiry_fefo',
+      'reports_excel',
+    ],
+  },
+  {
+    id: 'pro',
+    name: 'Licence Officine Pro',
+    description: 'Gestion clinique, comptable, tiers-payant et pilotage complet.',
+    maxUsers: 12,
+    maxSites: 3,
+    defaultDurationDays: 365,
+    suggestedPriceUSD: 900,
+    modules: [
+      'pos_sales',
+      'cash_register',
+      'inventory_stock',
+      'physical_inventory',
+      'procurement_pump',
+      'invoices_billing',
+      'credits_insurance',
+      'supplier_payables',
+      'patients_rx',
+      'narcotics_safety',
+      'expiry_fefo',
+      'audit_bpf',
+      'alerts_notifications',
+      'dashboard_bi',
+      'reports_excel',
+      'hr_schedules',
+    ],
+  },
+  {
+    id: 'enterprise',
+    name: 'Licence Entreprise Intégrale',
+    description: 'Tous les 18 modules inclus, multi-sites & émetteur de licences.',
+    maxUsers: 50,
+    maxSites: 10,
+    defaultDurationDays: 365,
+    suggestedPriceUSD: 1500,
+    modules: [...ALL_MODULE_IDS],
+  },
+];
 
 export function addDaysIso(fromDate: Date, days: number): string {
   const d = new Date(fromDate.getTime());
@@ -465,188 +520,356 @@ export function addDaysIso(fromDate: Date, days: number): string {
   return d.toISOString();
 }
 
-export function createDefaultSubscriptionsState(): ErpSubscriptionsState {
+export function isLifetimeLicense(
+  license?: { isLifetime?: boolean; validUntil?: string | null } | null
+): boolean {
+  if (!license) return false;
+  if (license.isLifetime === true) return true;
+  if (typeof license.validUntil === 'string') {
+    const d = new Date(license.validUntil);
+    if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 2090) return true;
+  }
+  return false;
+}
+
+export function formatLicenseValidityLabel(
+  license: { isLifetime?: boolean; validFrom?: string; validUntil?: string }
+): string {
+  if (isLifetimeLicense(license)) {
+    const fromLabel = license.validFrom
+      ? new Date(license.validFrom).toLocaleDateString('fr-FR')
+      : '—';
+    return `Depuis le ${fromLabel} · À vie (illimitée)`;
+  }
+  const fromLabel = license.validFrom ? new Date(license.validFrom).toLocaleDateString('fr-FR') : '—';
+  const toLabel = license.validUntil ? new Date(license.validUntil).toLocaleDateString('fr-FR') : '—';
+  return `Du ${fromLabel} au ${toLabel}`;
+}
+
+export function sanitizeAllowedModules(raw: unknown): ErpModuleId[] {
+  if (!Array.isArray(raw)) return [...ALL_MODULE_IDS];
+  const validSet = new Set<string>(ALL_MODULE_IDS);
+  return Array.from(new Set(raw.filter((x): x is ErpModuleId => typeof x === 'string' && validSet.has(x))));
+}
+
+export function toDateInputValue(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
+  return d.toISOString().slice(0, 10);
+}
+
+export function createDefaultLicenseState(): ErpLicenseState {
   const now = new Date();
-  const plus30 = addDaysIso(now, 30);
-  const plus14 = addDaysIso(now, 14);
-  const pastIso = addDaysIso(now, -1);
-
-  const makeRec = (
-    moduleId: ErpModuleId,
-    status: ModuleStatus,
-    expiresAt: string,
-    trialUsed = false
-  ): ModuleSubscriptionRecord => ({
-    moduleId,
-    status,
-    billingCycle: 'monthly',
-    startedAt: now.toISOString(),
-    expiresAt,
-    autoRenew: status === 'active',
-    seatsIncluded: 3,
-    trialUsed,
-    pricePaidUSD: status === 'active' ? MODULE_BY_ID[moduleId].monthlyPriceUSD : 0,
-  });
-
+  const validUntil = addDaysIso(now, 365);
   return {
-    schemaVersion: 2,
-    planLabel: 'Officine Modulaire À La Carte',
-    modules: {
-      pos_sales: makeRec('pos_sales', 'active', plus30, true),
-      inventory_stock: makeRec('inventory_stock', 'active', plus30, true),
-      invoices_billing: makeRec('invoices_billing', 'trial', plus14, true),
-      procurement_pump: makeRec('procurement_pump', 'trial', plus14, true),
-      reports_excel: makeRec('reports_excel', 'trial', plus14, true),
-      cash_register: makeRec('cash_register', 'trial', plus14, true),
-      inter_site_transfers: makeRec('inter_site_transfers', 'inactive', pastIso, false),
-      physical_inventory: makeRec('physical_inventory', 'inactive', pastIso, false),
-      supplier_payables: makeRec('supplier_payables', 'inactive', pastIso, false),
-      narcotics_safety: makeRec('narcotics_safety', 'inactive', pastIso, false),
-      alerts_notifications: makeRec('alerts_notifications', 'inactive', pastIso, false),
-      dashboard_bi: makeRec('dashboard_bi', 'inactive', pastIso, false),
-      credits_insurance: makeRec('credits_insurance', 'inactive', pastIso, false),
-      patients_rx: makeRec('patients_rx', 'inactive', pastIso, false),
-      expiry_fefo: makeRec('expiry_fefo', 'inactive', pastIso, false),
-      audit_bpf: makeRec('audit_bpf', 'inactive', pastIso, false),
-      hr_schedules: makeRec('hr_schedules', 'inactive', pastIso, false),
-      saas_admin: makeRec('saas_admin', 'inactive', pastIso, false),
+    schemaVersion: 3,
+    currentLicense: {
+      licenseKey: 'SHK-ORG-2026-INIT',
+      organizationName: 'Pharmacie Centrale (Kinshasa)',
+      planName: 'Licence Entreprise Intégrale',
+      status: 'active',
+      validFrom: now.toISOString(),
+      validUntil,
+      maxUsers: 15,
+      maxSites: 5,
+      allowedModules: [...ALL_MODULE_IDS],
+      priceUSD: 0,
+      billingRef: 'Licence Initiale Organisation',
+      contactEmail: 'admin@shekinah-pharma.cd',
+      contactPhone: '+243',
+      notes: 'Licence globale incluant l’accès aux modules autorisés et le quota utilisateurs.',
+      issuedAt: now.toISOString(),
+      issuedBy: 'Système',
+      updatedAt: now.toISOString(),
+      updatedBy: 'Système',
+      history: [
+        {
+          id: 'lic-init',
+          timestamp: now.toISOString(),
+          actor: 'Système',
+          action: 'Initialisation de la licence organisation',
+          details: '18/18 modules inclus · 15 utilisateurs max · Valable 365 jours.',
+        },
+      ],
     },
-    invoices: [],
+    issuedLicenses: [],
     updatedAt: now.toISOString(),
   };
 }
 
-export function normalizeSubscriptionsState(raw: any): ErpSubscriptionsState {
-  const defaults = createDefaultSubscriptionsState();
-  if (!raw || typeof raw !== 'object') return defaults;
+export function normalizeLicenseRecord(
+  raw: any,
+  fallback: OrganizationLicenseRecord
+): OrganizationLicenseRecord {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const statusRaw = String(raw.status || fallback.status);
+  const status: LicenseStatus =
+    statusRaw === 'active' || statusRaw === 'trial' || statusRaw === 'expired' || statusRaw === 'suspended'
+      ? statusRaw
+      : fallback.status;
 
-  const mergedModules = { ...defaults.modules };
-  if (raw.modules && typeof raw.modules === 'object') {
-    for (const mod of MODULES_CATALOG) {
-      const incoming = raw.modules[mod.id];
-      if (incoming && typeof incoming === 'object') {
-        mergedModules[mod.id] = {
-          ...defaults.modules[mod.id],
-          ...incoming,
-          moduleId: mod.id,
-        };
-      }
-    }
-  }
+  const maxUsersNum = Math.floor(Number(raw.maxUsers));
+  const maxSitesNum = Math.floor(Number(raw.maxSites));
+  const priceNum = Number(raw.priceUSD);
+
+  const validFrom =
+    typeof raw.validFrom === 'string' && !Number.isNaN(new Date(raw.validFrom).getTime())
+      ? raw.validFrom
+      : fallback.validFrom;
+  const isLifetime =
+    typeof raw.isLifetime === 'boolean'
+      ? raw.isLifetime
+      : isLifetimeLicense({ validUntil: raw.validUntil });
+  const validUntil = isLifetime
+    ? LIFETIME_VALID_UNTIL
+    : typeof raw.validUntil === 'string' && !Number.isNaN(new Date(raw.validUntil).getTime())
+    ? raw.validUntil
+    : fallback.validUntil;
 
   return {
-    schemaVersion: 1,
-    planLabel: typeof raw.planLabel === 'string' && raw.planLabel ? raw.planLabel : defaults.planLabel,
-    modules: mergedModules,
-    invoices: Array.isArray(raw.invoices) ? raw.invoices : [],
+    licenseKey: typeof raw.licenseKey === 'string' && raw.licenseKey.trim()
+      ? raw.licenseKey.trim().toUpperCase()
+      : fallback.licenseKey,
+    organizationName:
+      typeof raw.organizationName === 'string' && raw.organizationName.trim()
+        ? raw.organizationName.trim()
+        : fallback.organizationName,
+    planName:
+      typeof raw.planName === 'string' && raw.planName.trim()
+        ? raw.planName.trim()
+        : fallback.planName,
+    status: isLifetime && status === 'expired' ? 'active' : status,
+    validFrom,
+    validUntil,
+    isLifetime,
+    maxUsers: Number.isFinite(maxUsersNum) && maxUsersNum >= 1 ? Math.min(maxUsersNum, 10000) : fallback.maxUsers,
+    maxSites: Number.isFinite(maxSitesNum) && maxSitesNum >= 1 ? Math.min(maxSitesNum, 1000) : fallback.maxSites,
+    allowedModules: Array.isArray(raw.allowedModules)
+      ? sanitizeAllowedModules(raw.allowedModules)
+      : fallback.allowedModules,
+    priceUSD: Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : fallback.priceUSD,
+    billingRef: typeof raw.billingRef === 'string' ? raw.billingRef.trim() : fallback.billingRef,
+    contactEmail: typeof raw.contactEmail === 'string' ? raw.contactEmail.trim() : fallback.contactEmail,
+    contactPhone: typeof raw.contactPhone === 'string' ? raw.contactPhone.trim() : fallback.contactPhone,
+    notes: typeof raw.notes === 'string' ? raw.notes : fallback.notes,
+    issuedAt: typeof raw.issuedAt === 'string' ? raw.issuedAt : fallback.issuedAt,
+    issuedBy: typeof raw.issuedBy === 'string' ? raw.issuedBy : fallback.issuedBy,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : fallback.updatedAt,
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : fallback.updatedBy,
+    history: Array.isArray(raw.history) ? raw.history.slice(0, 100) : fallback.history,
+  };
+}
+
+export function normalizeIssuedLicense(raw: any): IssuedLicenseRecord | null {
+  if (!raw || typeof raw !== 'object' || !raw.id || !raw.licenseKey) return null;
+  const st = String(raw.status || 'ACTIVE');
+  const status: IssuedLicenseStatus =
+    st === 'ACTIVE' || st === 'UTILISEE' || st === 'REVOQUEE' || st === 'EXPIREE' ? st : 'ACTIVE';
+  const maxUsersNum = Math.floor(Number(raw.maxUsers));
+  const maxSitesNum = Math.floor(Number(raw.maxSites));
+  const priceNum = Number(raw.priceUSD);
+  const isLifetime =
+    typeof raw.isLifetime === 'boolean'
+      ? raw.isLifetime
+      : isLifetimeLicense({ validUntil: raw.validUntil });
+  return {
+    id: String(raw.id),
+    licenseKey: String(raw.licenseKey).trim().toUpperCase(),
+    organizationName: String(raw.organizationName || 'Organisation Cliente').trim(),
+    city: String(raw.city || 'Kinshasa').trim(),
+    contactName: String(raw.contactName || '').trim(),
+    contactPhone: String(raw.contactPhone || '').trim(),
+    planName: String(raw.planName || 'Licence Personnalisée').trim(),
+    allowedModules: sanitizeAllowedModules(raw.allowedModules),
+    maxUsers: Number.isFinite(maxUsersNum) && maxUsersNum >= 1 ? Math.min(maxUsersNum, 10000) : 5,
+    maxSites: Number.isFinite(maxSitesNum) && maxSitesNum >= 1 ? Math.min(maxSitesNum, 1000) : 1,
+    validFrom:
+      typeof raw.validFrom === 'string' && !Number.isNaN(new Date(raw.validFrom).getTime())
+        ? raw.validFrom
+        : new Date().toISOString(),
+    validUntil: isLifetime
+      ? LIFETIME_VALID_UNTIL
+      : typeof raw.validUntil === 'string' && !Number.isNaN(new Date(raw.validUntil).getTime())
+      ? raw.validUntil
+      : addDaysIso(new Date(), 365),
+    isLifetime,
+    priceUSD: Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : 0,
+    status: isLifetime && status === 'EXPIREE' ? 'ACTIVE' : status,
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+    createdBy: typeof raw.createdBy === 'string' ? raw.createdBy : 'Administrateur',
+    activatedAt: typeof raw.activatedAt === 'string' ? raw.activatedAt : undefined,
+    activatedBy: typeof raw.activatedBy === 'string' ? raw.activatedBy : undefined,
+  };
+}
+
+export function normalizeLicenseState(raw: any): ErpLicenseState {
+  const defaults = createDefaultLicenseState();
+  if (!raw || typeof raw !== 'object') return defaults;
+  return {
+    schemaVersion: 3,
+    currentLicense: normalizeLicenseRecord(raw.currentLicense, defaults.currentLicense),
+    issuedLicenses: Array.isArray(raw.issuedLicenses)
+      ? (raw.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+      : [],
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : defaults.updatedAt,
   };
 }
 
-export function computeEffectiveStatus(rec: ModuleSubscriptionRecord): ModuleStatus {
-  if (rec.status === 'inactive') return 'inactive';
-  if (rec.status === 'expired') return 'expired';
-  const expMs = new Date(rec.expiresAt).getTime();
-  if (Number.isNaN(expMs) || expMs <= Date.now()) {
+export function computeLicenseEffectiveStatus(
+  license: Pick<OrganizationLicenseRecord, 'status' | 'validFrom' | 'validUntil' | 'isLifetime'>
+): LicenseStatus {
+  if (license.status === 'suspended') return 'suspended';
+  if (isLifetimeLicense(license)) return license.status === 'trial' ? 'trial' : 'active';
+  if (license.status === 'expired') return 'expired';
+  const endMs = new Date(license.validUntil).getTime();
+  if (Number.isNaN(endMs) || endMs <= Date.now()) {
     return 'expired';
   }
-  return rec.status;
+  return license.status;
 }
 
-export function isModuleEntitled(rec: ModuleSubscriptionRecord): boolean {
-  const eff = computeEffectiveStatus(rec);
-  return eff === 'active' || eff === 'trial';
+export function isLicenseUsable(
+  license: Pick<OrganizationLicenseRecord, 'status' | 'validFrom' | 'validUntil' | 'isLifetime'>
+): boolean {
+  const st = computeLicenseEffectiveStatus(license);
+  return st === 'active' || st === 'trial';
 }
 
-export function getDaysRemaining(rec: ModuleSubscriptionRecord): number {
-  const expMs = new Date(rec.expiresAt).getTime();
-  if (Number.isNaN(expMs)) return 0;
-  const diff = expMs - Date.now();
+export function getLicenseDaysRemaining(validUntil: string, isLifetime?: boolean): number {
+  if (isLifetimeLicense({ isLifetime, validUntil })) return 99999;
+  const endMs = new Date(validUntil).getTime();
+  if (Number.isNaN(endMs)) return 0;
+  const diff = endMs - Date.now();
   if (diff <= 0) return 0;
   return Math.ceil(diff / (1000 * 60 * 60 * 24));
 }
 
-export function getPaymentMethodLabel(method: PaymentMethodSub): string {
-  switch (method) {
-    case 'MPESA':
-      return 'M-Pesa Vodacom';
-    case 'AIRTEL_MONEY':
-      return 'Airtel Money';
-    case 'ORANGE_MONEY':
-      return 'Orange Money';
-    case 'CARTE_BANCAIRE':
-      return 'Carte Bancaire (Visa / Mastercard)';
-    case 'VIREMENT':
-      return 'Virement Bancaire';
-    case 'CLE_LICENCE':
-      return 'Clé de Licence Officine';
-    default:
-      return method;
+export function getLicenseProgressPercent(validFrom: string, validUntil: string, isLifetime?: boolean): number {
+  if (isLifetimeLicense({ isLifetime, validUntil })) return 100;
+  const startMs = new Date(validFrom).getTime();
+  const endMs = new Date(validUntil).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return 0;
+  const now = Date.now();
+  if (now <= startMs) return 100;
+  if (now >= endMs) return 0;
+  return Math.max(0, Math.min(100, Math.round(((endMs - now) / (endMs - startMs)) * 100)));
+}
+
+export function getLicenseStatusLabel(status: LicenseStatus): string {
+  switch (status) {
+    case 'active':
+      return 'Active';
+    case 'trial':
+      return 'Période d’essai';
+    case 'expired':
+      return 'Expirée';
+    case 'suspended':
+      return 'Suspendue';
   }
 }
 
-export function buildSubscriptionInvoiceReportPayload(
-  invoice: SubscriptionInvoiceRecord,
-  ctx: { siteName?: string; operator?: string; exchangeRate?: number }
+export function getIssuedLicenseEffectiveStatus(lic: IssuedLicenseRecord): IssuedLicenseStatus {
+  if (lic.status === 'REVOQUEE') return 'REVOQUEE';
+  if (lic.status === 'UTILISEE') return 'UTILISEE';
+  if (isLifetimeLicense(lic)) return 'ACTIVE';
+  const endMs = new Date(lic.validUntil).getTime();
+  if (Number.isNaN(endMs) || endMs <= Date.now()) return 'EXPIREE';
+  return lic.status;
+}
+
+export function generateLicenseKeyString(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const seg = () => {
+    let out = '';
+    for (let i = 0; i < 4; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  };
+  return `SHK-${seg()}-${seg()}-${seg()}`;
+}
+
+export function buildLicenseCertificateReportPayload(
+  license: Pick<
+    OrganizationLicenseRecord,
+    | 'licenseKey'
+    | 'organizationName'
+    | 'planName'
+    | 'validFrom'
+    | 'validUntil'
+    | 'isLifetime'
+    | 'maxUsers'
+    | 'maxSites'
+    | 'allowedModules'
+    | 'priceUSD'
+    | 'billingRef'
+    | 'notes'
+  > & { status: string; activeUsersCount?: number },
+  ctx: { operator?: string; exchangeRate?: number } = {}
 ): ReportPayload {
+  const rate = ctx.exchangeRate || 2230;
+  const priceCDF = Math.round((license.priceUSD || 0) * rate);
+  const validityLabel = formatLicenseValidityLabel(license);
   return {
-    fileNamePrefix: `Facture_Abonnement_${invoice.invoiceNumber}`,
-    title: `Facture d'Abonnement Modulaire — ${invoice.invoiceNumber}`,
-    subtitle: `Licence logicielle SHEKINAH PHARMA · Cycle ${
-      invoice.billingCycle === 'annual' ? 'Annuel (-20%)' : 'Mensuel'
-    }`,
-    siteName: ctx.siteName || 'Pharmacie Centrale',
-    operator: invoice.paidBy || ctx.operator || 'Administrateur',
-    periodLabel: `${new Date(invoice.periodStart).toLocaleDateString('fr-FR')} → ${new Date(
-      invoice.periodEnd
-    ).toLocaleDateString('fr-FR')}`,
+    fileNamePrefix: `Certificat_Licence_${license.licenseKey}`,
+    title: `Certificat de Licence Organisation — ${license.organizationName}`,
+    subtitle: `${license.planName} · Clé : ${license.licenseKey}`,
+    siteName: license.organizationName,
+    operator: ctx.operator || 'Administrateur',
+    periodLabel: validityLabel,
     orientation: 'portrait',
     summary: [
-      { label: 'N° Facture', value: invoice.invoiceNumber },
-      { label: 'Statut Paiement', value: 'RÉGLÉE / ACTIVE' },
-      { label: 'Total Payé USD', value: `$ ${invoice.totalUSD.toFixed(2)}` },
-      { label: 'Équivalent CDF', value: `${invoice.totalCDF.toLocaleString()} FC` },
+      { label: 'Statut Licence', value: isLifetimeLicense(license) ? `${license.status.toUpperCase()} · À VIE` : license.status.toUpperCase() },
+      {
+        label: 'Utilisateurs Autorisés',
+        value:
+          license.activeUsersCount !== undefined
+            ? `${license.activeUsersCount} / ${license.maxUsers}`
+            : `${license.maxUsers} max`,
+      },
+      { label: 'Modules Inclus', value: `${license.allowedModules.length} / ${MODULES_CATALOG.length}` },
+      { label: 'Montant Licence', value: `$ ${(license.priceUSD || 0).toFixed(2)}` },
     ],
     sections: [
       {
-        title: 'Détails de l’Abonnement & Période de Validité',
+        title: 'Informations de la Licence',
         columns: [
           { key: 'field', header: 'Rubrique' },
           { key: 'value', header: 'Détail' },
         ],
         rows: [
-          { field: 'Mode de Règlement', value: getPaymentMethodLabel(invoice.paymentMethod) },
-          { field: 'Compte / Référence', value: invoice.paymentAccount || 'Validation Officine' },
+          { field: 'Organisation titulaire', value: license.organizationName },
+          { field: 'Formule / Plan', value: license.planName },
+          { field: 'Clé de licence', value: license.licenseKey },
           {
-            field: 'Période Couverte',
-            value: `${new Date(invoice.periodStart).toLocaleDateString('fr-FR')} → ${new Date(
-              invoice.periodEnd
-            ).toLocaleDateString('fr-FR')}`,
+            field: 'Période de validité',
+            value: validityLabel,
           },
-          { field: 'Sous-total Tarif Standard', value: `$ ${invoice.subtotalUSD.toFixed(2)}` },
-          { field: 'Remise Pack / Annuelle', value: `- $ ${invoice.discountUSD.toFixed(2)}` },
-          { field: 'Net Payé', value: `$ ${invoice.totalUSD.toFixed(2)} (${invoice.totalCDF.toLocaleString()} FC)` },
+          { field: 'Quota utilisateurs actifs', value: `${license.maxUsers} utilisateur(s)` },
+          { field: 'Sites / Succursales autorisés', value: `${license.maxSites} site(s)` },
+          {
+            field: 'Montant payé',
+            value: `$ ${(license.priceUSD || 0).toFixed(2)} (≈ ${priceCDF.toLocaleString()} CDF)`,
+          },
+          { field: 'Référence paiement', value: license.billingRef || '—' },
+          { field: 'Notes', value: license.notes || '—' },
         ],
       },
       {
-        title: `Modules Activés (${invoice.moduleIds.length})`,
+        title: `Accès & Modules Inclus (${license.allowedModules.length}/${MODULES_CATALOG.length})`,
         columns: [
           { key: 'index', header: '#', align: 'center' },
-          { key: 'moduleName', header: 'Module ERP Souscrit' },
-          { key: 'cycle', header: 'Formule' },
-          { key: 'unitPrice', header: 'Tarif Catalogue', align: 'right' },
+          { key: 'category', header: 'Catégorie' },
+          { key: 'name', header: 'Module ERP' },
+          { key: 'access', header: 'Statut', align: 'center' },
         ],
-        rows: invoice.moduleIds.map((mId, i) => {
-          const spec = MODULE_BY_ID[mId];
-          const price =
-            invoice.billingCycle === 'annual' ? spec?.annualPriceUSD || 0 : spec?.monthlyPriceUSD || 0;
-          return {
-            index: i + 1,
-            moduleName: spec?.name || invoice.moduleNames[i] || mId,
-            cycle: invoice.billingCycle === 'annual' ? 'Annuel (12 mois)' : 'Mensuel (30 jours)',
-            unitPrice: `$ ${price.toFixed(2)}`,
-          };
-        }),
+        rows: MODULES_CATALOG.map((m, i) => ({
+          index: i + 1,
+          category: m.category,
+          name: m.name,
+          access: license.allowedModules.includes(m.id) ? 'AUTORISÉ' : 'VERROUILLÉ',
+        })),
       },
     ],
   };

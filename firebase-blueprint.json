@@ -212,6 +212,18 @@
       },
       "required": ["roles", "users"]
     },
+    "OrganizationLicense": {
+      "title": "OrganizationLicense",
+      "description": "Unified organization software license covering validity period, user/site quotas, allowed modules, and issued client licenses",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "currentLicense": { "type": "object" },
+        "issuedLicenses": { "type": "array" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["currentLicense"]
+    },
     "CashSession": {
       "title": "CashSession",
       "description": "POS cash register session & Z-report",
@@ -409,6 +421,10 @@
     "/settings/rbac": {
       "schema": "RbacConfig",
       "description": "Global RBAC roles, permissions matrix, and non-secret user assignments"
+    },
+    "/settings/license": {
+      "schema": "OrganizationLicense",
+      "description": "Unified organization license, validity dates, user quota, allowed modules, and issued keys"
     },
     "/sites/{siteId}": {
       "schema": "Site",

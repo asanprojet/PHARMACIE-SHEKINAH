@@ -1,132 +1,216 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { db } from './firebase';
 import { useAuth } from './AuthContext';
-import {
-  createErpDoc,
-  fetchCollectionOnce,
-  saveErpSettingsPartial,
-  subscribeErpSettingsDoc,
-  updateErpDoc,
-} from './lib/erpDb';
+import { useRbac } from './RbacContext';
+import { getBackendAuthToken } from './lib/erpDb';
 import {
   addDaysIso,
-  computeEffectiveStatus,
-  createDefaultSubscriptionsState,
-  FULL_PACK_BUNDLE_DISCOUNT,
-  isModuleEntitled,
-  MODULE_BY_ID,
+  computeLicenseEffectiveStatus,
+  createDefaultLicenseState,
+  getLicenseDaysRemaining,
+  isLicenseUsable,
+  isLifetimeLicense,
+  LIFETIME_VALID_UNTIL,
   MODULES_CATALOG,
-  normalizeSubscriptionsState,
+  normalizeIssuedLicense,
+  normalizeLicenseRecord,
+  normalizeLicenseState,
+  sanitizeAllowedModules,
   TAB_TO_MODULE_ID,
-  type BillingCycle,
+  type ErpLicenseState,
   type ErpModuleId,
-  type ErpSubscriptionsState,
-  type ModuleStatus,
-  type ModuleSubscriptionRecord,
-  type PaymentMethodSub,
-  type SubscriptionInvoiceRecord,
+  type IssuedLicenseRecord,
+  type LicenseStatus,
+  type OrganizationLicenseRecord,
 } from './lib/modulesCatalog';
 
-interface SubscribeParams {
-  moduleIds: ErpModuleId[];
-  billingCycle: BillingCycle;
-  paymentMethod: PaymentMethodSub;
-  paymentAccount?: string;
-  exchangeRate: number;
-  applyFullPackDiscount?: boolean;
+const LICENSE_CACHE_KEY = 'shekinah_org_license_v3';
+
+export interface UpdateCurrentLicenseInput {
+  organizationName?: string;
+  planName?: string;
+  status?: LicenseStatus;
+  validFrom?: string;
+  validUntil?: string;
+  isLifetime?: boolean;
+  maxUsers?: number;
+  maxSites?: number;
+  allowedModules?: ErpModuleId[];
+  priceUSD?: number;
+  billingRef?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  notes?: string;
+  auditAction?: string;
+  auditDetails?: string;
 }
 
-interface ModuleContextValue {
-  subscriptionsState: ErpSubscriptionsState;
-  activeModuleCount: number;
-  trialModuleCount: number;
-  monthlyEquivalentUSD: number;
+export interface IssueLicenseInput {
+  organizationName: string;
+  city?: string;
+  contactName?: string;
+  contactPhone?: string;
+  planName: string;
+  allowedModules: ErpModuleId[];
+  maxUsers: number;
+  maxSites: number;
+  validFrom: string;
+  validUntil: string;
+  isLifetime?: boolean;
+  priceUSD: number;
+  notes?: string;
+}
+
+interface LicenseContextValue {
+  license: OrganizationLicenseRecord;
+  issuedLicenses: IssuedLicenseRecord[];
+  effectiveStatus: LicenseStatus;
+  daysRemaining: number;
+  isLifetime: boolean;
+  isLicenseValid: boolean;
+  activeUsersCount: number;
+  isSeatsFull: boolean;
+  includedModuleCount: number;
+  loading: boolean;
+  saving: boolean;
   isModuleUnlocked: (moduleId: ErpModuleId) => boolean;
   isTabUnlocked: (tabId: string) => boolean;
-  getModuleRecord: (moduleId: ErpModuleId) => ModuleSubscriptionRecord;
-  getModuleStatus: (moduleId: ErpModuleId) => ModuleStatus;
-  startModuleTrial: (moduleId: ErpModuleId) => Promise<void>;
-  activateAllTrials: () => Promise<number>;
-  subscribeToModules: (params: SubscribeParams) => Promise<SubscriptionInvoiceRecord>;
-  toggleAutoRenew: (moduleId: ErpModuleId) => Promise<void>;
-  suspendModule: (moduleId: ErpModuleId) => Promise<void>;
+  refreshLicense: () => Promise<void>;
+  updateCurrentLicense: (patch: UpdateCurrentLicenseInput) => Promise<void>;
+  extendCurrentLicense: (days: number) => Promise<void>;
+  activateLicenseKey: (licenseKey: string) => Promise<OrganizationLicenseRecord>;
+  issueLicense: (input: IssueLicenseInput) => Promise<IssuedLicenseRecord>;
+  updateIssuedLicense: (id: string, patch: Partial<IssuedLicenseRecord>) => Promise<void>;
+  deleteIssuedLicense: (id: string) => Promise<void>;
 }
 
-const ModuleContext = createContext<ModuleContextValue | undefined>(undefined);
+const ModuleContext = createContext<LicenseContextValue | undefined>(undefined);
+
+function readCachedLicense(): ErpLicenseState {
+  try {
+    const raw = localStorage.getItem(LICENSE_CACHE_KEY);
+    if (raw) return normalizeLicenseState(JSON.parse(raw));
+  } catch {
+    // ignore parse errors
+  }
+  return createDefaultLicenseState();
+}
+
+function writeCachedLicense(state: ErpLicenseState) {
+  try {
+    localStorage.setItem(LICENSE_CACHE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 export function ModuleProvider({ children }: { children: ReactNode }) {
-  const { authReady, currentUser } = useAuth();
-  const [subscriptionsState, setSubscriptionsState] = useState<ErpSubscriptionsState>(() => {
+  const { authReady, currentUser, firebaseUser } = useAuth();
+  const { users: rbacUsers } = useRbac();
+
+  const [state, setState] = useState<ErpLicenseState>(() => readCachedLicense());
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const authFetch = useCallback(async (url: string, options: RequestInit = {}) => {
+    const token = await getBackendAuthToken();
+    if (!token) {
+      throw new Error('Session authentifiée requise.');
+    }
+    const res = await fetch(url, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(options.headers || {}),
+      },
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error || `Erreur serveur HTTP ${res.status}`);
+    }
+    return json;
+  }, []);
+
+  const syncToFirestoreIfGoogle = useCallback(
+    async (nextState: ErpLicenseState) => {
+      if (!firebaseUser) return;
+      try {
+        await setDoc(doc(db, 'settings', 'license'), nextState, { merge: true });
+      } catch (err) {
+        console.warn('Synchronisation licence Firestore différée:', err);
+      }
+    },
+    [firebaseUser]
+  );
+
+  const refreshLicense = useCallback(async () => {
+    if (!currentUser) return;
+    setLoading(true);
     try {
-      const raw = localStorage.getItem('pharmaflow_erp_settings');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.subscriptions) {
-          return normalizeSubscriptionsState(parsed.subscriptions);
-        }
+      const res = await authFetch('/api/license/status');
+      if (res?.currentLicense) {
+        const defaults = createDefaultLicenseState();
+        const nextState: ErpLicenseState = {
+          schemaVersion: 3,
+          currentLicense: normalizeLicenseRecord(res.currentLicense, defaults.currentLicense),
+          issuedLicenses: Array.isArray(res.issuedLicenses)
+            ? (res.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+            : [],
+          updatedAt: new Date().toISOString(),
+        };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        return;
       }
     } catch {
-      // ignore
-    }
-    return createDefaultSubscriptionsState();
-  });
-
-  useEffect(() => {
-    if (!authReady) return;
-    const unsub = subscribeErpSettingsDoc((cfg) => {
-      if (cfg?.subscriptions) {
-        setSubscriptionsState(normalizeSubscriptionsState(cfg.subscriptions));
-      }
-    });
-    return unsub;
-  }, [authReady]);
-
-  const persistSubscriptions = useCallback(
-    async (nextState: ErpSubscriptionsState, auditAction?: string) => {
-      const operator = currentUser?.displayName || currentUser?.email || 'Administrateur';
-      const siteId = currentUser?.siteId || 'site1';
-
-      setSubscriptionsState(nextState);
-      await saveErpSettingsPartial({ subscriptions: nextState }, operator);
-
-      if (auditAction && currentUser) {
+      if (firebaseUser) {
         try {
-          await createErpDoc(siteId, 'auditlogs', {
-            userId: operator,
-            action: auditAction,
-            timestamp: new Date().toISOString(),
-          });
+          const snap = await getDoc(doc(db, 'settings', 'license'));
+          if (snap.exists()) {
+            const norm = normalizeLicenseState(snap.data());
+            setState(norm);
+            writeCachedLicense(norm);
+          }
         } catch {
-          // audit non bloquant
+          // keep local cache
         }
       }
-    },
-    [currentUser]
-  );
+    } finally {
+      setLoading(false);
+    }
+  }, [authFetch, currentUser, firebaseUser]);
 
-  const getModuleRecord = useCallback(
-    (moduleId: ErpModuleId): ModuleSubscriptionRecord => {
-      return subscriptionsState.modules[moduleId] || createDefaultSubscriptionsState().modules[moduleId];
-    },
-    [subscriptionsState]
-  );
+  useEffect(() => {
+    if (!authReady || !currentUser) return;
+    refreshLicense();
+  }, [authReady, currentUser, refreshLicense]);
 
-  const getModuleStatus = useCallback(
-    (moduleId: ErpModuleId): ModuleStatus => {
-      return computeEffectiveStatus(getModuleRecord(moduleId));
-    },
-    [getModuleRecord]
+  const license = state.currentLicense;
+  const isLifetime = useMemo(() => isLifetimeLicense(license), [license]);
+  const effectiveStatus = useMemo(() => computeLicenseEffectiveStatus(license), [license]);
+  const daysRemaining = useMemo(
+    () => getLicenseDaysRemaining(license.validUntil, license.isLifetime),
+    [license.validUntil, license.isLifetime]
   );
+  const isLicenseValid = useMemo(() => isLicenseUsable(license), [license]);
+  const activeUsersCount = useMemo(() => rbacUsers.filter((u) => u.active).length, [rbacUsers]);
+  const isSeatsFull = activeUsersCount >= license.maxUsers;
+  const includedModuleCount = license.allowedModules.length;
 
   const isModuleUnlocked = useCallback(
     (moduleId: ErpModuleId): boolean => {
-      return isModuleEntitled(getModuleRecord(moduleId));
+      if (!isLicenseValid) return false;
+      return license.allowedModules.includes(moduleId);
     },
-    [getModuleRecord]
+    [isLicenseValid, license.allowedModules]
   );
 
   const isTabUnlocked = useCallback(
     (tabId: string): boolean => {
-      if (tabId === 'settings' || tabId === 'modules') return true;
+      // License management, Settings, and Access Control stay reachable so admins can renew/manage seats even if expired
+      if (tabId === 'modules' || tabId === 'settings' || tabId === 'access_control') return true;
       const moduleId = TAB_TO_MODULE_ID[tabId];
       if (!moduleId) return true;
       return isModuleUnlocked(moduleId);
@@ -134,321 +218,199 @@ export function ModuleProvider({ children }: { children: ReactNode }) {
     [isModuleUnlocked]
   );
 
-  const startModuleTrial = useCallback(
-    async (moduleId: ErpModuleId) => {
-      const spec = MODULE_BY_ID[moduleId];
-      const existing = getModuleRecord(moduleId);
-      if (existing.trialUsed && computeEffectiveStatus(existing) !== 'inactive') {
-        throw new Error(`L'essai gratuit de 14 jours pour « ${spec.shortName} » a déjà été utilisé.`);
+  const updateCurrentLicense = useCallback(
+    async (patch: UpdateCurrentLicenseInput) => {
+      setSaving(true);
+      try {
+        const res = await authFetch('/api/license/current', {
+          method: 'PUT',
+          body: JSON.stringify({
+            ...patch,
+            allowedModules: patch.allowedModules
+              ? sanitizeAllowedModules(patch.allowedModules)
+              : undefined,
+          }),
+        });
+        const nextLicense = normalizeLicenseRecord(res.currentLicense, state.currentLicense);
+        const nextState: ErpLicenseState = {
+          ...state,
+          currentLicense: nextLicense,
+          updatedAt: new Date().toISOString(),
+        };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        await syncToFirestoreIfGoogle(nextState);
+      } finally {
+        setSaving(false);
       }
-
-      const now = new Date();
-      const expiresAt = addDaysIso(now, 14);
-      const nextModules: Record<ErpModuleId, ModuleSubscriptionRecord> = {
-        ...subscriptionsState.modules,
-        [moduleId]: {
-          ...existing,
-          moduleId,
-          status: 'trial',
-          billingCycle: 'monthly',
-          startedAt: now.toISOString(),
-          expiresAt,
-          autoRenew: false,
-          trialUsed: true,
-        },
-      };
-
-      const nextState: ErpSubscriptionsState = {
-        ...subscriptionsState,
-        modules: nextModules,
-        updatedAt: now.toISOString(),
-      };
-
-      await persistSubscriptions(
-        nextState,
-        `Activation Essai Gratuit 14j du module : ${spec.name}`
-      );
     },
-    [getModuleRecord, persistSubscriptions, subscriptionsState]
+    [authFetch, state, syncToFirestoreIfGoogle]
   );
 
-  const activateAllTrials = useCallback(async (): Promise<number> => {
-    const now = new Date();
-    const expiresAt = addDaysIso(now, 14);
-    const nextModules = { ...subscriptionsState.modules };
-    let activatedCount = 0;
-
-    for (const mod of MODULES_CATALOG) {
-      const existing = getModuleRecord(mod.id);
-      const eff = computeEffectiveStatus(existing);
-      if (eff === 'inactive' || eff === 'expired') {
-        nextModules[mod.id] = {
-          ...existing,
-          moduleId: mod.id,
-          status: 'trial',
-          billingCycle: 'monthly',
-          startedAt: now.toISOString(),
-          expiresAt,
-          autoRenew: false,
-          trialUsed: true,
-        };
-        activatedCount += 1;
-      }
-    }
-
-    if (activatedCount > 0) {
-      const nextState: ErpSubscriptionsState = {
-        ...subscriptionsState,
-        modules: nextModules,
-        updatedAt: now.toISOString(),
-      };
-      await persistSubscriptions(
-        nextState,
-        `Activation Essai 14j groupé sur ${activatedCount} module(s)`
-      );
-    }
-
-    return activatedCount;
-  }, [getModuleRecord, persistSubscriptions, subscriptionsState]);
-
-  const subscribeToModules = useCallback(
-    async ({
-      moduleIds,
-      billingCycle,
-      paymentMethod,
-      paymentAccount,
-      exchangeRate,
-      applyFullPackDiscount,
-    }: SubscribeParams): Promise<SubscriptionInvoiceRecord> => {
-      let targetIds = Array.from(new Set(moduleIds));
-      let effectiveCycle = billingCycle;
-      let matchedLicense: any = null;
-      const siteId = currentUser?.siteId || 'site1';
-
-      if (paymentMethod === 'CLE_LICENCE' && paymentAccount?.trim()) {
-        const cleanKey = paymentAccount.trim().toUpperCase();
-        const licenses = await fetchCollectionOnce(siteId, 'saas_licenses').catch(() => []);
-        matchedLicense = licenses.find(
-          (l: any) => String(l.licenseKey || '').toUpperCase() === cleanKey
-        );
-        if (matchedLicense) {
-          if (matchedLicense.status !== 'ACTIVE') {
-            throw new Error(`La clé de licence « ${cleanKey} » a déjà été utilisée ou révoquée.`);
-          }
-          if (Array.isArray(matchedLicense.moduleIds) && matchedLicense.moduleIds.length > 0) {
-            targetIds = Array.from(new Set([...targetIds, ...matchedLicense.moduleIds])) as ErpModuleId[];
-          }
-          if (matchedLicense.cycle === 'annual' || matchedLicense.cycle === 'monthly') {
-            effectiveCycle = matchedLicense.cycle;
-          }
-        }
-      }
-
-      const uniqueIds = targetIds;
-      if (uniqueIds.length === 0) {
-        throw new Error('Veuillez sélectionner au moins un module à activer.');
-      }
-
-      const now = new Date();
-      const durationDays = effectiveCycle === 'annual' ? 365 : 30;
-      const isFullPack =
-        applyFullPackDiscount ?? uniqueIds.length === MODULES_CATALOG.length;
-
-      let subtotalUSD = 0;
-      const nextModules = { ...subscriptionsState.modules };
-
-      for (const mId of uniqueIds) {
-        const spec = MODULE_BY_ID[mId];
-        const unitPrice = billingCycle === 'annual' ? spec.annualPriceUSD : spec.monthlyPriceUSD;
-        subtotalUSD += unitPrice;
-
-        const currentRec = getModuleRecord(mId);
-        const currentExpMs = new Date(currentRec.expiresAt).getTime();
-        // Si le module est déjà actif, prolonger à partir de son échéance actuelle
-        const baseDate =
-          currentRec.status === 'active' && !Number.isNaN(currentExpMs) && currentExpMs > now.getTime()
-            ? new Date(currentExpMs)
-            : now;
-
-        const newExpiresAt = addDaysIso(baseDate, durationDays);
-
-        nextModules[mId] = {
-          moduleId: mId,
+  const extendCurrentLicense = useCallback(
+    async (days: number) => {
+      if (isLifetime) {
+        await updateCurrentLicense({
           status: 'active',
-          billingCycle,
-          startedAt:
-            currentRec.status === 'active' && currentRec.startedAt
-              ? currentRec.startedAt
-              : now.toISOString(),
-          expiresAt: newExpiresAt,
-          autoRenew: true,
-          seatsIncluded: currentRec.seatsIncluded || 3,
-          lastPaymentRef: paymentAccount || paymentMethod,
-          pricePaidUSD: Number(
-            (isFullPack ? unitPrice * (1 - FULL_PACK_BUNDLE_DISCOUNT) : unitPrice).toFixed(2)
-          ),
-          trialUsed: true,
+          isLifetime: true,
+          validUntil: LIFETIME_VALID_UNTIL,
+          auditAction: 'Vérification licence à vie',
+          auditDetails: 'Licence déjà perpétuelle (sans expiration).',
+        });
+        return;
+      }
+      const now = new Date();
+      const currentEndMs = new Date(license.validUntil).getTime();
+      const baseDate = !Number.isNaN(currentEndMs) && currentEndMs > now.getTime() ? new Date(currentEndMs) : now;
+      const newValidUntil = addDaysIso(baseDate, days);
+      await updateCurrentLicense({
+        status: 'active',
+        isLifetime: false,
+        validUntil: newValidUntil,
+        auditAction: `Prolongation de la licence (+${days} jours)`,
+        auditDetails: `Nouvelle échéance : ${new Date(newValidUntil).toLocaleDateString('fr-FR')}`,
+      });
+    },
+    [isLifetime, license.validUntil, updateCurrentLicense]
+  );
+
+  const activateLicenseKey = useCallback(
+    async (licenseKey: string): Promise<OrganizationLicenseRecord> => {
+      setSaving(true);
+      try {
+        const res = await authFetch('/api/license/activate', {
+          method: 'POST',
+          body: JSON.stringify({ licenseKey: licenseKey.trim().toUpperCase() }),
+        });
+        const nextLicense = normalizeLicenseRecord(res.currentLicense, state.currentLicense);
+        const nextIssued = Array.isArray(res.issuedLicenses)
+          ? (res.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+          : state.issuedLicenses;
+        const nextState: ErpLicenseState = {
+          schemaVersion: 3,
+          currentLicense: nextLicense,
+          issuedLicenses: nextIssued,
+          updatedAt: new Date().toISOString(),
         };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        await syncToFirestoreIfGoogle(nextState);
+        return nextLicense;
+      } finally {
+        setSaving(false);
       }
-
-      const discountUSD = isFullPack
-        ? Number((subtotalUSD * FULL_PACK_BUNDLE_DISCOUNT).toFixed(2))
-        : 0;
-      const totalUSD = Number(Math.max(0, subtotalUSD - discountUSD).toFixed(2));
-      const totalCDF = Math.round(totalUSD * (exchangeRate || 2230));
-      const operator = currentUser?.displayName || currentUser?.email || 'Administrateur';
-      const periodEnd = addDaysIso(now, durationDays);
-
-      const invoice: SubscriptionInvoiceRecord = {
-        id: `inv-${Date.now()}`,
-        invoiceNumber: `ABO-${now.getFullYear()}-${String(Date.now()).slice(-5)}`,
-        createdAt: now.toISOString(),
-        moduleIds: uniqueIds,
-        moduleNames: uniqueIds.map((id) => MODULE_BY_ID[id].shortName),
-        billingCycle,
-        paymentMethod,
-        paymentAccount: paymentAccount?.trim() || undefined,
-        subtotalUSD: Number(subtotalUSD.toFixed(2)),
-        discountUSD,
-        totalUSD,
-        totalCDF,
-        periodStart: now.toISOString(),
-        periodEnd,
-        paidBy: operator,
-        status: 'PAYE',
-      };
-
-      const activeCountAfter = MODULES_CATALOG.filter((m) =>
-        isModuleEntitled(nextModules[m.id])
-      ).length;
-
-      const nextState: ErpSubscriptionsState = {
-        ...subscriptionsState,
-        planLabel:
-          activeCountAfter === MODULES_CATALOG.length
-            ? 'Pack Officine Intégrale'
-            : `Officine Modulaire (${activeCountAfter}/${MODULES_CATALOG.length})`,
-        modules: nextModules,
-        invoices: [invoice, ...subscriptionsState.invoices].slice(0, 100),
-        updatedAt: now.toISOString(),
-      };
-
-      await persistSubscriptions(
-        nextState,
-        `Abonnement Module(s) [${invoice.invoiceNumber}] : ${invoice.moduleNames.join(', ')} — $${totalUSD.toFixed(
-          2
-        )} (${effectiveCycle === 'annual' ? 'Annuel' : 'Mensuel'})`
-      );
-
-      if (matchedLicense) {
-        await updateErpDoc(siteId, 'saas_licenses', matchedLicense.id, {
-          status: 'UTILISEE',
-          usedAt: now.toISOString(),
-        }).catch(() => {});
-      }
-
-      return invoice;
     },
-    [currentUser, getModuleRecord, persistSubscriptions, subscriptionsState]
+    [authFetch, state, syncToFirestoreIfGoogle]
   );
 
-  const toggleAutoRenew = useCallback(
-    async (moduleId: ErpModuleId) => {
-      const existing = getModuleRecord(moduleId);
-      const spec = MODULE_BY_ID[moduleId];
-      const nextAuto = !existing.autoRenew;
-      const nextState: ErpSubscriptionsState = {
-        ...subscriptionsState,
-        modules: {
-          ...subscriptionsState.modules,
-          [moduleId]: {
-            ...existing,
-            autoRenew: nextAuto,
-          },
-        },
-        updatedAt: new Date().toISOString(),
-      };
-      await persistSubscriptions(
-        nextState,
-        `Renouvellement automatique ${nextAuto ? 'activé' : 'désactivé'} pour ${spec.shortName}`
-      );
-    },
-    [getModuleRecord, persistSubscriptions, subscriptionsState]
-  );
-
-  const suspendModule = useCallback(
-    async (moduleId: ErpModuleId) => {
-      const existing = getModuleRecord(moduleId);
-      const spec = MODULE_BY_ID[moduleId];
-      const nextModules: Record<ErpModuleId, ModuleSubscriptionRecord> = {
-        ...subscriptionsState.modules,
-        [moduleId]: {
-          ...existing,
-          status: 'inactive',
-          autoRenew: false,
-        },
-      };
-      const activeAfter = MODULES_CATALOG.filter((m) =>
-        isModuleEntitled(nextModules[m.id])
-      ).length;
-
-      const nextState: ErpSubscriptionsState = {
-        ...subscriptionsState,
-        planLabel:
-          activeAfter === MODULES_CATALOG.length
-            ? 'Pack Officine Intégrale'
-            : `Officine Modulaire (${activeAfter}/${MODULES_CATALOG.length})`,
-        modules: nextModules,
-        updatedAt: new Date().toISOString(),
-      };
-      await persistSubscriptions(
-        nextState,
-        `Suspension / Désabonnement du module : ${spec.name}`
-      );
-    },
-    [getModuleRecord, persistSubscriptions, subscriptionsState]
-  );
-
-  const { activeModuleCount, trialModuleCount, monthlyEquivalentUSD } = useMemo(() => {
-    let active = 0;
-    let trial = 0;
-    let monthlySum = 0;
-
-    for (const mod of MODULES_CATALOG) {
-      const rec = getModuleRecord(mod.id);
-      const st = computeEffectiveStatus(rec);
-      if (st === 'active') {
-        active += 1;
-        monthlySum +=
-          rec.billingCycle === 'annual' ? Number((mod.annualPriceUSD / 12).toFixed(2)) : mod.monthlyPriceUSD;
-      } else if (st === 'trial') {
-        trial += 1;
+  const issueLicense = useCallback(
+    async (input: IssueLicenseInput): Promise<IssuedLicenseRecord> => {
+      setSaving(true);
+      try {
+        const res = await authFetch('/api/license/issued', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        });
+        const created = normalizeIssuedLicense(res.issued) as IssuedLicenseRecord;
+        const nextIssued = Array.isArray(res.issuedLicenses)
+          ? (res.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+          : [created, ...state.issuedLicenses];
+        const nextState: ErpLicenseState = {
+          ...state,
+          issuedLicenses: nextIssued,
+          updatedAt: new Date().toISOString(),
+        };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        await syncToFirestoreIfGoogle(nextState);
+        return created;
+      } finally {
+        setSaving(false);
       }
-    }
+    },
+    [authFetch, state, syncToFirestoreIfGoogle]
+  );
 
-    return {
-      activeModuleCount: active,
-      trialModuleCount: trial,
-      monthlyEquivalentUSD: Number(monthlySum.toFixed(2)),
-    };
-  }, [getModuleRecord]);
+  const updateIssuedLicense = useCallback(
+    async (id: string, patch: Partial<IssuedLicenseRecord>) => {
+      setSaving(true);
+      try {
+        const res = await authFetch(`/api/license/issued/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        });
+        const nextIssued = Array.isArray(res.issuedLicenses)
+          ? (res.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+          : state.issuedLicenses;
+        const nextState: ErpLicenseState = {
+          ...state,
+          issuedLicenses: nextIssued,
+          updatedAt: new Date().toISOString(),
+        };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        await syncToFirestoreIfGoogle(nextState);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [authFetch, state, syncToFirestoreIfGoogle]
+  );
+
+  const deleteIssuedLicense = useCallback(
+    async (id: string) => {
+      setSaving(true);
+      try {
+        const res = await authFetch(`/api/license/issued/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+        const nextIssued = Array.isArray(res.issuedLicenses)
+          ? (res.issuedLicenses.map(normalizeIssuedLicense).filter(Boolean) as IssuedLicenseRecord[])
+          : state.issuedLicenses.filter((i) => i.id !== id);
+        const nextState: ErpLicenseState = {
+          ...state,
+          issuedLicenses: nextIssued,
+          updatedAt: new Date().toISOString(),
+        };
+        setState(nextState);
+        writeCachedLicense(nextState);
+        await syncToFirestoreIfGoogle(nextState);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [authFetch, state, syncToFirestoreIfGoogle]
+  );
+
+  // Keep included count synced accurately with catalog
+  const safeIncludedCount = useMemo(
+    () => MODULES_CATALOG.filter((m) => license.allowedModules.includes(m.id)).length,
+    [license.allowedModules]
+  );
 
   return (
     <ModuleContext.Provider
       value={{
-        subscriptionsState,
-        activeModuleCount,
-        trialModuleCount,
-        monthlyEquivalentUSD,
+        license,
+        issuedLicenses: state.issuedLicenses,
+        effectiveStatus,
+        daysRemaining,
+        isLifetime,
+        isLicenseValid,
+        activeUsersCount,
+        isSeatsFull,
+        includedModuleCount: safeIncludedCount || includedModuleCount,
+        loading,
+        saving,
         isModuleUnlocked,
         isTabUnlocked,
-        getModuleRecord,
-        getModuleStatus,
-        startModuleTrial,
-        activateAllTrials,
-        subscribeToModules,
-        toggleAutoRenew,
-        suspendModule,
+        refreshLicense,
+        updateCurrentLicense,
+        extendCurrentLicense,
+        activateLicenseKey,
+        issueLicense,
+        updateIssuedLicense,
+        deleteIssuedLicense,
       }}
     >
       {children}
@@ -456,10 +418,12 @@ export function ModuleProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function useModules(): ModuleContextValue {
+export function useModules(): LicenseContextValue {
   const ctx = useContext(ModuleContext);
   if (!ctx) {
-    throw new Error('useModules doit être utilisé dans un ModuleProvider.');
+    throw new Error('useModules / useLicense doit être utilisé dans un ModuleProvider.');
   }
   return ctx;
 }
+
+export const useLicense = useModules;

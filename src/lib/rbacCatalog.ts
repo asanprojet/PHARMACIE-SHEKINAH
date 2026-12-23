@@ -92,10 +92,64 @@ export interface RbacAuditEntry {
   details?: string;
 }
 
+export interface DataAccessGrant {
+  id: string;
+  granteeType: 'user' | 'role';
+  granteeId: string;
+  targetType: 'user' | 'role' | 'all';
+  targetId: string;
+  collections: string[];
+  note?: string;
+  expiresAt?: string | null;
+  grantedBy: string;
+  grantedAt: string;
+}
+
+export interface CallerScopeIdentity {
+  uid: string;
+  username: string;
+  displayName: string;
+  email: string;
+  roleId: string;
+  isAdmin: boolean;
+}
+
+export interface DataScopeCollectionMeta {
+  id: string;
+  label: string;
+  shortLabel: string;
+  group: 'Ventes & Finance' | 'Clinique & Audit' | 'Logistique & RH';
+}
+
+export const DATA_SCOPE_COLLECTIONS: DataScopeCollectionMeta[] = [
+  { id: 'sales', label: 'Ventes & Tickets POS', shortLabel: 'Ventes', group: 'Ventes & Finance' },
+  { id: 'invoices', label: 'Factures de ventes', shortLabel: 'Factures', group: 'Ventes & Finance' },
+  { id: 'credits', label: 'Crédits clients', shortLabel: 'Crédits', group: 'Ventes & Finance' },
+  { id: 'cash_register', label: 'Clôtures & Rapports Z', shortLabel: 'Rapport Z', group: 'Ventes & Finance' },
+  { id: 'cash_sessions', label: 'Sessions de caisse', shortLabel: 'Sessions', group: 'Ventes & Finance' },
+  { id: 'cash_expenses', label: 'Dépenses de caisse', shortLabel: 'Dépenses', group: 'Ventes & Finance' },
+  { id: 'patients', label: 'Dossiers patients', shortLabel: 'Patients', group: 'Clinique & Audit' },
+  { id: 'prescriptions', label: 'Ordonnances', shortLabel: 'Ordonnances', group: 'Clinique & Audit' },
+  { id: 'narcotics', label: 'Stupéfiants & substances', shortLabel: 'Stupéfiants', group: 'Clinique & Audit' },
+  { id: 'audit', label: 'Journal d’audit & traçabilité', shortLabel: 'Audit', group: 'Clinique & Audit' },
+  { id: 'audit_logs', label: 'Logs d’activité', shortLabel: 'Logs', group: 'Clinique & Audit' },
+  { id: 'reports', label: 'Rapports personnalisés', shortLabel: 'Rapports', group: 'Clinique & Audit' },
+  { id: 'purchases', label: 'Achats & Bons de commande', shortLabel: 'Achats', group: 'Logistique & RH' },
+  { id: 'purchase_orders', label: 'Commandes fournisseurs', shortLabel: 'Commandes', group: 'Logistique & RH' },
+  { id: 'payables', label: 'Dettes & Assureurs', shortLabel: 'Dettes', group: 'Logistique & RH' },
+  { id: 'physical_inventory', label: 'Inventaires physiques', shortLabel: 'Inventaires', group: 'Logistique & RH' },
+  { id: 'transfers', label: 'Transferts multi-sites', shortLabel: 'Transferts', group: 'Logistique & RH' },
+  { id: 'notifications', label: 'Alertes & relances', shortLabel: 'Relances', group: 'Logistique & RH' },
+  { id: 'hr', label: 'RH, gardes & primes', shortLabel: 'RH', group: 'Logistique & RH' },
+];
+
+const SCOPED_COLLECTION_SET = new Set<string>(DATA_SCOPE_COLLECTIONS.map((c) => c.id));
+
 export interface RbacConfigState {
   schemaVersion: number;
   roles: RbacRole[];
   users: RbacUserAccount[];
+  dataGrants: DataAccessGrant[];
   audit: RbacAuditEntry[];
   updatedAt: string;
   updatedBy: string;
@@ -280,11 +334,11 @@ export const RBAC_RESOURCES: RbacResourceMeta[] = [
   },
   {
     id: 'modules',
-    label: 'Modules & Abonnements',
-    shortLabel: 'Modules',
+    label: 'Licence & Accès Organisation',
+    shortLabel: 'Licence',
     category: 'Administration & Réseau',
     shortcut: 'F1',
-    description: 'Souscription et renouvellement des modules ERP',
+    description: 'Gestion de la licence globale, période de validité, quota utilisateurs et accès',
     actions: ['view', 'create', 'edit', 'export', 'approve'],
     sensitive: true,
   },
@@ -631,9 +685,10 @@ export function createDefaultUsers(): RbacUserAccount[] {
 export function createDefaultRbacConfig(): RbacConfigState {
   const now = new Date().toISOString();
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     roles: createDefaultRoles(),
     users: createDefaultUsers(),
+    dataGrants: [],
     audit: [
       {
         id: `rbac-init-${Date.now()}`,
@@ -643,7 +698,7 @@ export function createDefaultRbacConfig(): RbacConfigState {
         category: 'SECURITY',
         action: 'Initialisation RBAC',
         target: '6 rôles standards',
-        details: 'Matrice de droits d’accès pharmaceutique initialisée conformément aux BPD.',
+        details: 'Matrice de droits d’accès pharmaceutique et cloisonnement des données par compte initialisés.',
       },
     ],
     updatedAt: now,
@@ -753,13 +808,221 @@ export function normalizeRbacConfig(raw: any): RbacConfigState {
     : defaults.audit;
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     roles: Array.from(rolesMap.values()),
     users: normalizedUsers,
+    dataGrants: normalizeDataGrants(raw.dataGrants),
     audit: incomingAudit,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : defaults.updatedAt,
     updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : 'Administrateur',
   };
+}
+
+export function isScopedCollection(collectionName: string): boolean {
+  const clean = String(collectionName || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (SCOPED_COLLECTION_SET.has(clean)) return true;
+  if (clean.startsWith('report') || clean.startsWith('cash_') || clean.startsWith('audit')) return true;
+  return false;
+}
+
+export function normalizeDataGrants(raw: unknown): DataAccessGrant[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: DataAccessGrant[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const g = item as Record<string, any>;
+    const granteeType: 'user' | 'role' = g.granteeType === 'role' ? 'role' : 'user';
+    const granteeId = String(g.granteeId || '').trim().toLowerCase();
+    const targetType: 'user' | 'role' | 'all' =
+      g.targetType === 'all' ? 'all' : g.targetType === 'role' ? 'role' : 'user';
+    const targetId =
+      targetType === 'all' ? '*' : String(g.targetId || '').trim().toLowerCase();
+    if (!granteeId || !targetId) continue;
+
+    const rawCols = Array.isArray(g.collections)
+      ? g.collections.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+      : ['*'];
+    const collections = rawCols.length === 0 || rawCols.includes('*')
+      ? ['*']
+      : Array.from(new Set(rawCols));
+
+    const id = String(g.id || `grant-${Date.now()}-${result.length}`).trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    result.push({
+      id,
+      granteeType,
+      granteeId,
+      targetType,
+      targetId,
+      collections,
+      note: typeof g.note === 'string' ? g.note.trim().slice(0, 240) : '',
+      expiresAt: typeof g.expiresAt === 'string' && g.expiresAt.trim() ? g.expiresAt.trim() : null,
+      grantedBy: String(g.grantedBy || 'Architecte').trim(),
+      grantedAt: typeof g.grantedAt === 'string' ? g.grantedAt : new Date().toISOString(),
+    });
+  }
+  return result.slice(0, 200);
+}
+
+function getRecordIdentityValues(record: Record<string, any>): string[] {
+  const fields = [
+    'createdByUid',
+    'ownerUid',
+    'cashierUid',
+    'authorUid',
+    'createdByUsername',
+    'cashierUsername',
+    'authorUsername',
+    'userId',
+    'createdBy',
+    'createdByName',
+    'cashier',
+    'cashierName',
+    'operator',
+    'seller',
+    'requestedBy',
+    'recordedBy',
+    'owner',
+    'author',
+  ];
+  const out: string[] = [];
+  for (const field of fields) {
+    const val = record?.[field];
+    if (typeof val === 'string' && val.trim()) {
+      out.push(val.trim().toLowerCase());
+    }
+  }
+  return out;
+}
+
+export function isRecordOwnedByCaller(
+  record: Record<string, any>,
+  caller: CallerScopeIdentity
+): boolean {
+  if (!record || typeof record !== 'object') return false;
+  const callerIds = [
+    caller.uid,
+    caller.username,
+    caller.displayName,
+    caller.email,
+  ]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (callerIds.length === 0) return false;
+  const recordIds = getRecordIdentityValues(record);
+  return recordIds.some((rv) => callerIds.includes(rv));
+}
+
+function resolveRecordOwnerRoleIds(
+  record: Record<string, any>,
+  users: RbacUserAccount[]
+): string[] {
+  const roleIds = new Set<string>();
+  if (typeof record?.createdByRole === 'string' && record.createdByRole.trim()) {
+    roleIds.add(record.createdByRole.trim().toLowerCase());
+  }
+  if (typeof record?.ownerRole === 'string' && record.ownerRole.trim()) {
+    roleIds.add(record.ownerRole.trim().toLowerCase());
+  }
+  const recordIds = getRecordIdentityValues(record);
+  if (recordIds.length > 0) {
+    for (const u of users) {
+      const userKeys = [u.id, u.username, u.fullName, u.email]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean);
+      if (recordIds.some((rv) => userKeys.includes(rv))) {
+        roleIds.add(u.roleId.toLowerCase());
+      }
+    }
+  }
+  return Array.from(roleIds);
+}
+
+function isRecordOwnedByUserTarget(
+  record: Record<string, any>,
+  targetUserIdOrName: string,
+  users: RbacUserAccount[]
+): boolean {
+  const target = targetUserIdOrName.trim().toLowerCase();
+  if (!target) return false;
+  const targetKeys = new Set<string>([target]);
+  for (const u of users) {
+    const matches =
+      u.id.toLowerCase() === target ||
+      u.username.toLowerCase() === target ||
+      u.email.toLowerCase() === target;
+    if (matches) {
+      targetKeys.add(u.id.toLowerCase());
+      targetKeys.add(u.username.toLowerCase());
+      targetKeys.add(u.fullName.toLowerCase());
+      targetKeys.add(u.email.toLowerCase());
+    }
+  }
+  const recordIds = getRecordIdentityValues(record);
+  return recordIds.some((rv) => targetKeys.has(rv));
+}
+
+export function isGrantCurrentlyActive(grant: DataAccessGrant, nowMs = Date.now()): boolean {
+  if (!grant.expiresAt) return true;
+  const exp = new Date(grant.expiresAt).getTime();
+  if (Number.isNaN(exp)) return true;
+  return exp > nowMs;
+}
+
+export function callerHasDataAccessToRecord(
+  record: Record<string, any>,
+  collectionName: string,
+  caller: CallerScopeIdentity,
+  rbac: Pick<RbacConfigState, 'users' | 'dataGrants'>
+): boolean {
+  if (caller.isAdmin || caller.roleId === 'super_admin' || caller.roleId === 'owner') {
+    return true;
+  }
+  const col = String(collectionName || '').trim().toLowerCase();
+  if (!isScopedCollection(col)) return true;
+  if (isRecordOwnedByCaller(record, caller)) return true;
+
+  const grants = Array.isArray(rbac.dataGrants) ? rbac.dataGrants : [];
+  if (grants.length === 0) return false;
+
+  const nowMs = Date.now();
+  const callerUsername = caller.username.trim().toLowerCase();
+  const callerUid = caller.uid.trim().toLowerCase();
+  const callerRole = caller.roleId.trim().toLowerCase();
+
+  for (const grant of grants) {
+    if (!isGrantCurrentlyActive(grant, nowMs)) continue;
+
+    // 1. Does grant apply to this caller?
+    const granteeMatches =
+      (grant.granteeType === 'user' &&
+        (grant.granteeId === callerUsername || grant.granteeId === callerUid)) ||
+      (grant.granteeType === 'role' && grant.granteeId === callerRole);
+    if (!granteeMatches) continue;
+
+    // 2. Does grant cover this collection / data X?
+    const colMatches =
+      grant.collections.includes('*') || grant.collections.includes(col);
+    if (!colMatches) continue;
+
+    // 3. Does grant cover the record owner (all / account Y / role Z)?
+    if (grant.targetType === 'all') return true;
+    if (
+      grant.targetType === 'user' &&
+      isRecordOwnedByUserTarget(record, grant.targetId, rbac.users)
+    ) {
+      return true;
+    }
+    if (grant.targetType === 'role') {
+      const ownerRoles = resolveRecordOwnerRoleIds(record, rbac.users);
+      if (ownerRoles.includes(grant.targetId)) return true;
+    }
+  }
+  return false;
 }
 
 export function roleHasPermission(

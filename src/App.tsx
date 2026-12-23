@@ -9,6 +9,7 @@ import { ToastProvider } from './ToastContext';
 import { ThemeProvider } from './ThemeContext';
 import { ModuleProvider } from './ModuleContext';
 import { RbacProvider } from './RbacContext';
+import { SyncProvider } from './SyncContext';
 import Login from './Login';
 import ProfessionalLayout from './ProfessionalLayout';
 import ReportPrintHost from './components/ReportPrintHost';
@@ -35,24 +36,26 @@ export default function App() {
     <ThemeProvider>
       <ToastProvider>
         <AuthProvider>
-          <RbacProvider>
-            <ModuleProvider>
-              <BrowserRouter>
-                <Routes>
-                  <Route path="/login" element={<Login />} />
-                  <Route
-                    path="/*"
-                    element={
-                      <ProtectedRoute>
-                        <ProfessionalLayout />
-                      </ProtectedRoute>
-                    }
-                  />
-                </Routes>
-              </BrowserRouter>
-              <ReportPrintHost />
-            </ModuleProvider>
-          </RbacProvider>
+          <SyncProvider>
+            <RbacProvider>
+              <ModuleProvider>
+                <BrowserRouter>
+                  <Routes>
+                    <Route path="/login" element={<Login />} />
+                    <Route
+                      path="/*"
+                      element={
+                        <ProtectedRoute>
+                          <ProfessionalLayout />
+                        </ProtectedRoute>
+                      }
+                    />
+                  </Routes>
+                </BrowserRouter>
+                <ReportPrintHost />
+              </ModuleProvider>
+            </RbacProvider>
+          </SyncProvider>
         </AuthProvider>
       </ToastProvider>
     </ThemeProvider>

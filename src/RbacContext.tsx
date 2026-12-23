@@ -2,14 +2,17 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
 import { useAuth } from './AuthContext';
-import { getBackendAuthToken } from './lib/erpDb';
+import { getBackendAuthToken, registerErpScopeHooks } from './lib/erpDb';
 import {
+  callerHasDataAccessToRecord,
   createDefaultRbacConfig,
   createEmptyPermissions,
   createFullPermissions,
   normalizePermissionsMap,
   normalizeRbacConfig,
   roleHasPermission,
+  type CallerScopeIdentity,
+  type DataAccessGrant,
   type RbacActionId,
   type RbacConfigState,
   type RbacResourceId,
@@ -43,10 +46,21 @@ export interface CreateOrUpdateUserInput {
   password?: string;
 }
 
+export interface CreateDataGrantInput {
+  granteeType: 'user' | 'role';
+  granteeId: string;
+  targetType: 'user' | 'role' | 'all';
+  targetId: string;
+  collections: string[];
+  note?: string;
+  expiresAt?: string | null;
+}
+
 interface RbacContextValue {
   config: RbacConfigState;
   roles: RbacRole[];
   users: RbacUserAccount[];
+  dataGrants: DataAccessGrant[];
   loading: boolean;
   saving: boolean;
   activeRole: RbacRole;
@@ -56,6 +70,7 @@ interface RbacContextValue {
   canSwitchRoles: boolean;
   setSimulatedRole: (roleId: string | null) => void;
   hasPermission: (resource: RbacResourceId, action?: RbacActionId) => boolean;
+  canAccessRecord: (record: Record<string, any>, collectionName: string) => boolean;
   getRoleById: (roleId: string) => RbacRole | undefined;
   refreshRbac: () => Promise<void>;
   createRole: (input: CreateRoleInput) => Promise<RbacRole>;
@@ -68,6 +83,8 @@ interface RbacContextValue {
   assignUserRole: (userId: string, roleId: string) => Promise<void>;
   resetUserPassword: (username: string, password: string) => Promise<void>;
   deleteUser: (userId: string) => Promise<void>;
+  createDataGrant: (input: CreateDataGrantInput) => Promise<DataAccessGrant>;
+  deleteDataGrant: (grantId: string) => Promise<void>;
   resetDefaults: () => Promise<void>;
 }
 
@@ -635,12 +652,93 @@ export function RbacProvider({ children }: { children: React.ReactNode }) {
     );
   }, [persistRoles]);
 
+  const createDataGrant = useCallback(
+    async (input: CreateDataGrantInput): Promise<DataAccessGrant> => {
+      setSaving(true);
+      try {
+        const res = await authFetch('/api/rbac/data-grants', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        });
+        if (res?.data) {
+          const norm = normalizeRbacConfig(res.data);
+          setConfig(norm);
+          writeCachedRbac(norm);
+        }
+        return res.grant as DataAccessGrant;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [authFetch]
+  );
+
+  const deleteDataGrant = useCallback(
+    async (grantId: string) => {
+      setSaving(true);
+      try {
+        const res = await authFetch(`/api/rbac/data-grants/${encodeURIComponent(grantId)}`, {
+          method: 'DELETE',
+        });
+        if (res?.data) {
+          const norm = normalizeRbacConfig(res.data);
+          setConfig(norm);
+          writeCachedRbac(norm);
+        }
+      } finally {
+        setSaving(false);
+      }
+    },
+    [authFetch]
+  );
+
+  const canAccessRecord = useCallback(
+    (record: Record<string, any>, collectionName: string): boolean => {
+      if (!currentUser) return false;
+      const isAdmin =
+        currentUser.authMode === 'google' ||
+        currentUser.role === 'super_admin' ||
+        currentUser.role === 'owner';
+      const caller: CallerScopeIdentity = {
+        uid: currentUser.uid,
+        username: (currentUser.username || currentUser.email.split('@')[0] || currentUser.uid).toLowerCase(),
+        displayName: currentUser.displayName,
+        email: currentUser.email,
+        roleId: currentUser.role,
+        isAdmin,
+      };
+      return callerHasDataAccessToRecord(record, collectionName, caller, config);
+    },
+    [config, currentUser]
+  );
+
+  // Register scope filter and owner metadata stamper into erpDb so offline cache & Firestore
+  // fallback enforce the exact same per-user data isolation as PostgreSQL.
+  useEffect(() => {
+    registerErpScopeHooks(
+      (items, collectionName) => {
+        if (!currentUser) return items;
+        return items.filter((item) => canAccessRecord(item, collectionName));
+      },
+      () => {
+        if (!currentUser) return null;
+        return {
+          uid: currentUser.uid,
+          username: (currentUser.username || currentUser.email.split('@')[0] || currentUser.uid).toLowerCase(),
+          displayName: currentUser.displayName,
+          roleId: currentUser.role,
+        };
+      }
+    );
+  }, [currentUser, canAccessRecord]);
+
   return (
     <RbacContext.Provider
       value={{
         config,
         roles: config.roles,
         users: config.users,
+        dataGrants: config.dataGrants || [],
         loading,
         saving,
         activeRole,
@@ -650,6 +748,7 @@ export function RbacProvider({ children }: { children: React.ReactNode }) {
         canSwitchRoles,
         setSimulatedRole,
         hasPermission,
+        canAccessRecord,
         getRoleById,
         refreshRbac,
         createRole,
@@ -662,6 +761,8 @@ export function RbacProvider({ children }: { children: React.ReactNode }) {
         assignUserRole,
         resetUserPassword,
         deleteUser,
+        createDataGrant,
+        deleteDataGrant,
         resetDefaults,
       }}
     >

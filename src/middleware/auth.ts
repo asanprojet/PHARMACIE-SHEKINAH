@@ -15,11 +15,30 @@ export interface AuthRequest extends Request {
 }
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+let persistedSigningSecret: string | null = null;
+
+export const setPersistedSigningSecret = (secret: string | null) => {
+  if (secret && secret.trim().length >= 32) {
+    persistedSigningSecret = secret.trim();
+  }
+};
+
+export const getSigningSecretSource = (): 'env' | 'postgres' | 'ephemeral' => {
+  if (process.env.LOCAL_AUTH_SECRET && process.env.LOCAL_AUTH_SECRET.trim().length >= 16) {
+    return 'env';
+  }
+  if (process.env.SQL_PASSWORD && process.env.SQL_PASSWORD.trim().length >= 8) {
+    return 'env';
+  }
+  if (persistedSigningSecret) return 'postgres';
+  return 'ephemeral';
+};
 
 const getSigningSecret = (): string => {
   return (
     process.env.LOCAL_AUTH_SECRET ||
     process.env.SQL_PASSWORD ||
+    persistedSigningSecret ||
     EPHEMERAL_FALLBACK_SECRET
   );
 };

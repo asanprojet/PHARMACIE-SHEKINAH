@@ -29,8 +29,10 @@ import {
 } from 'lucide-react';
 import { useRbac } from './RbacContext';
 import { useAuth } from './AuthContext';
+import { useLicense } from './ModuleContext';
 import { useToast } from './ToastContext';
 import ReportExportMenu from './components/ReportExportMenu';
+import DataDelegationTab from './components/DataDelegationTab';
 import {
   RBAC_ACTIONS,
   RBAC_RESOURCES,
@@ -48,7 +50,7 @@ import {
   type RoleColorKey,
 } from './lib/rbacCatalog';
 
-type RbacTab = 'users' | 'roles' | 'matrix' | 'audit';
+type RbacTab = 'users' | 'roles' | 'matrix' | 'delegations' | 'audit';
 
 interface SiteOption {
   id: string;
@@ -86,6 +88,7 @@ export default function AccessControlCenter() {
     config,
     roles,
     users,
+    dataGrants,
     loading,
     saving,
     canManageAccess,
@@ -106,6 +109,7 @@ export default function AccessControlCenter() {
     refreshRbac,
   } = useRbac();
   const { showToast, confirmAction } = useToast();
+  const { license, isSeatsFull } = useLicense();
 
   const [tab, setTab] = useState<RbacTab>('users');
   const [sites, setSites] = useState<SiteOption[]>(DEFAULT_SITES);
@@ -531,12 +535,18 @@ export default function AccessControlCenter() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-[#0c1222] border border-slate-800 rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Utilisateurs ERP</span>
-            <Users size={15} className="text-blue-400" />
+            <span>Utilisateurs ERP (Licence)</span>
+            <Users size={15} className={isSeatsFull ? 'text-amber-400' : 'text-blue-400'} />
           </div>
-          <div className="text-2xl font-extrabold text-white mt-1.5 tabular-nums">{users.length}</div>
-          <div className="text-[11px] text-emerald-400 mt-0.5">
-            {activeUsersCount} actif(s) · {suspendedUsersCount} suspendu(s)
+          <div className="text-2xl font-extrabold text-white mt-1.5 tabular-nums">
+            {activeUsersCount}
+            <span className="text-sm font-semibold text-slate-400"> / {license.maxUsers}</span>
+          </div>
+          <div className={`text-[11px] mt-0.5 ${isSeatsFull ? 'text-amber-400' : 'text-emerald-400'}`}>
+            {isSeatsFull
+              ? 'Quota atteint · '
+              : `${Math.max(0, license.maxUsers - activeUsersCount)} place(s) libre(s) · `}
+            {suspendedUsersCount} suspendu(s)
           </div>
         </div>
 
@@ -582,6 +592,7 @@ export default function AccessControlCenter() {
           { id: 'users' as RbacTab, label: `Utilisateurs (${users.length})`, icon: Users },
           { id: 'roles' as RbacTab, label: `Rôles & Profils (${roles.length})`, icon: Shield },
           { id: 'matrix' as RbacTab, label: 'Matrice des Accès', icon: KeyRound },
+          { id: 'delegations' as RbacTab, label: `Cloisonnement & Délégations (${dataGrants.length})`, icon: Lock },
           { id: 'audit' as RbacTab, label: `Journal RBAC (${config.audit.length})`, icon: History },
         ].map((item) => {
           const Icon = item.icon;
@@ -610,6 +621,16 @@ export default function AccessControlCenter() {
       {/* ============================ TAB 1: USERS ============================ */}
       {tab === 'users' && (
         <div className="space-y-4">
+          {isSeatsFull && (
+            <div className="bg-amber-500/10 border border-amber-500/35 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={16} className="text-amber-400 shrink-0" />
+                <span>
+                  Quota de la licence <strong>{license.planName}</strong> atteint ({activeUsersCount}/{license.maxUsers} utilisateurs actifs). Pour ajouter ou réactiver un compte, augmentez le quota dans <strong>Licence &amp; Accès</strong> ou suspendez un compte inactif.
+                </span>
+              </div>
+            </div>
+          )}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-[#0c1222] border border-slate-800 rounded-2xl p-3.5">
             <div className="flex flex-col sm:flex-row flex-1 items-stretch sm:items-center gap-2.5">
               <div className="relative flex-1 max-w-md">
@@ -1453,6 +1474,9 @@ export default function AccessControlCenter() {
           )}
         </div>
       )}
+
+      {/* ============================ TAB: DATA DELEGATIONS ============================ */}
+      {tab === 'delegations' && <DataDelegationTab />}
 
       {/* ============================ TAB 4: AUDIT ============================ */}
       {tab === 'audit' && (
